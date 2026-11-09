@@ -31,6 +31,7 @@ if !A_IsAdmin {
 }
 
 #include Lib\AutoHotInterception.ahk
+#include Lib\InterceptionStatus.ahk
 
 SetWorkingDir A_ScriptDir
 ; 图标: exe 直接用自己内嵌的图标 (Icon1), 不释放成文件; 直接运行 .ahk 时用 icon.png
@@ -44,7 +45,11 @@ InstallKeybdHook
 InstallMouseHook
 DllCall("winmm\timeBeginPeriod", "UInt", 1) ; 让间隔精确到 1ms 左右
 
-AHI := AutoHotInterception()
+AHI := 0
+AHIInitError := ""
+try AHI := AutoHotInterception()
+catch as e
+	AHIInitError := e.Message
 CfgFile := A_ScriptDir "\Biubiu按键小工具.ini"
 KEY_ROWS := 14
 MOUSE_ROWS := 4
@@ -77,16 +82,17 @@ StopKey := ""
 ; 使用第一个键盘 / 鼠标设备发送输入
 KbId := 0
 MouseId := 0
-for id, dev in AHI.GetDeviceList() {
+try for id, dev in AHI.GetDeviceList() {
 	if (dev.IsMouse && !MouseId)
 		MouseId := id
 	else if (!dev.IsMouse && !KbId)
 		KbId := id
 }
-if (!KbId || !MouseId) {
-	CheckDriver()
-	ExitApp
+catch as e {
+	if (AHIInitError = "")
+		AHIInitError := "查询 Interception 设备失败：" e.Message
 }
+DriverStatus := InterceptionStatus(AHI, AHIInitError, KbId, MouseId, StopAll)
 
 ; ---------------- 界面 ----------------
 g := Gui(, "Biubiu按键小工具")
@@ -220,18 +226,21 @@ g.Add("Text", "x24 y" BODY + 354 " w570 cGray"
 
 tabs.UseTab()
 txtStatus := g.Add("Text", "x15 y" TOP + 515 " w590 cGray")
+DriverStatus.Attach(g, TOP + 545, 590)
 
 LoadConfig()
 ApplyHotkeys()
 UpdateSlotEmptyPreview()
 SetStatus("")
-g.Show("w620 h" TOP + 540)
+g.Show("w620 h" TOP + 615)
 return
 
 ; ---------------- 运行 ----------------
 StartMacro(*) {
 	global Running, Jobs
 	if (Running || Selling)
+		return
+	if !DriverStatus.EnsureReady()
 		return
 	errs := ""
 	newJobs := []
@@ -347,6 +356,8 @@ KeyRelease(codes) {
 StartSell(*) {
 	global Selling
 	if (Running || Selling)
+		return
+	if !DriverStatus.EnsureReady()
 		return
 	if (err := ValidateSell()) != "" {
 		MsgBox(err, "Biubiu按键小工具", "Icon!")

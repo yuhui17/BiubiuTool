@@ -26,16 +26,13 @@ class AutoHotInterception {
 			dllFile := A_LineFile "\..\" bitness "\" dllName
 		}
 		if (!FileExist(dllFile)) {
-			MsgBox("Unable to find " dllFile ", exiting...`nYou should extract both x86 and x64 folders from the library folder in interception.zip into AHI's lib folder.")
-			ExitApp
+			throw Error("找不到 Interception 组件：" dllFile "。请恢复 Lib 文件夹后重启本工具。")
 		}
 
 		hModule := DllCall("LoadLibrary", "Str", dllFile, "Ptr")
 		if (hModule == 0) {
 			this_bitness := A_PtrSize == 8 ? "64-bit" : "32-bit"
-			other_bitness := A_PtrSize == 4 ? "64-bit" : "32-bit"
-			MsgBox("Bitness of " dllName " does not match bitness of AHK.`nAHK is " this_bitness ", but " dllName " is " other_bitness ".")
-			ExitApp
+			throw Error("Interception DLL 加载失败，请检查组件是否完整及位数是否匹配（AHK " this_bitness "）。")
 		}
 		DllCall("FreeLibrary", "Ptr", hModule)
 
@@ -45,10 +42,8 @@ class AutoHotInterception {
 		} else {
 			dllFile := A_LineFile "\..\" dllName
 		}
-		hintMessage := "Try right-clicking " dllFile ", select Properties, and if there is an 'Unblock' checkbox, tick it`nAlternatively, running Unblocker.ps1 in the lib folder (ideally as admin) can do this for you."
 		if (!FileExist(dllFile)) {
-			MsgBox("Unable to find " dllFile ", exiting...")
-			ExitApp
+			throw Error("找不到 Interception 组件：" dllFile "。请恢复 Lib 文件夹后重启本工具。")
 		}
 
 		asm := CLR_LoadLibrary(dllFile)
@@ -56,12 +51,10 @@ class AutoHotInterception {
 			this.Instance := asm.CreateInstance("AutoHotInterception.Manager")
 		}
 		catch {
-			MsgBox(dllName " failed to load`n`n" hintMessage)
-			ExitApp
+			throw Error(dllName " 加载失败，请解除 DLL 的锁定后重启本工具。")
 		}
 		if (this.Instance.OkCheck() != "OK") {
-			MsgBox(dllName " loaded but check failed!`n`n" hintMessage)
-			ExitApp
+			throw Error(dllName " 初始化检查失败，请检查组件后重启本工具。")
 		}
 	}
 

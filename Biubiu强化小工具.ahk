@@ -35,6 +35,7 @@ if !A_IsAdmin {
 }
 
 #include Lib\AutoHotInterception.ahk
+#include Lib\InterceptionStatus.ahk
 
 SetWorkingDir A_ScriptDir
 ; 图标: exe 直接用自己内嵌的图标 (Icon1), 不释放成文件; 直接运行 .ahk 时用 icon.png
@@ -48,7 +49,11 @@ InstallKeybdHook
 InstallMouseHook
 DllCall("winmm\timeBeginPeriod", "UInt", 1) ; 让间隔精确到 1ms 左右
 
-AHI := AutoHotInterception()
+AHI := 0
+AHIInitError := ""
+try AHI := AutoHotInterception()
+catch as e
+	AHIInitError := e.Message
 CfgFile := A_ScriptDir "\Biubiu强化小工具.ini"
 ; 强化完成后侦测位置会出现其中一种图: GEM (要往上拖走) 或 空 (直接下一格)
 ; 空格子: 背包格子里没有东西的样子; 强化用来跳过没道具的格子, 贩卖用来判断格子有没有东西 / 有没有卖掉
@@ -87,17 +92,18 @@ PageNames := ["ITEM 1", "ITEM 2"]
 ; 使用第一个键盘 / 鼠标设备发送输入 (键盘用来按 Enter 确认)
 KbId := 0
 MouseId := 0
-for id, dev in AHI.GetDeviceList() {
+try for id, dev in AHI.GetDeviceList() {
 	if (dev.IsMouse && !MouseId)
 		MouseId := id
 	else if (!dev.IsMouse && !KbId)
 		KbId := id
 }
-SC_ENTER := GetKeySC("Enter")
-if (!KbId || !MouseId) {
-	CheckDriver()
-	ExitApp
+catch as e {
+	if (AHIInitError = "")
+		AHIInitError := "查询 Interception 设备失败：" e.Message
 }
+SC_ENTER := GetKeySC("Enter")
+DriverStatus := InterceptionStatus(AHI, AHIInitError, KbId, MouseId, StopRun)
 
 ; ---------------- 界面 ----------------
 g := Gui(, "Biubiu强化小工具")
@@ -181,12 +187,13 @@ g.Add("Text", "x130 y" TOP + 730, "下")
 g.Add("Text", "x150 y" TOP + 730 " cGray", "(含 Enter 确认; 虚拟机漏点可设 2~3)")
 
 txtStatus := g.Add("Text", "x15 y" TOP + 770 " w400 cGray")
+DriverStatus.Attach(g, TOP + 800, 390)
 
 LoadConfig()
 ApplyHotkeys()
 UpdatePreviews()
 SetStatus("")
-g.Show("w420 h" TOP + 796)
+g.Show("w420 h" TOP + 870)
 return
 
 ; ---------------- 运行 ----------------
@@ -194,6 +201,8 @@ return
 StartRun(mode, *) {
 	global Running
 	if Running
+		return
+	if !DriverStatus.EnsureReady()
 		return
 	if (err := Validate(mode)) != "" {
 		MsgBox(err, "Biubiu强化小工具", "Icon!")
