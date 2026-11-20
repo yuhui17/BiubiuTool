@@ -36,6 +36,7 @@ if !A_IsAdmin {
 
 #include Lib\AutoHotInterception.ahk
 #include Lib\InterceptionStatus.ahk
+#include Lib\TargetWindow.ahk
 
 SetWorkingDir A_ScriptDir
 ; 图标: exe 直接用自己内嵌的图标 (Icon1), 不释放成文件; 直接运行 .ahk 时用 icon.png
@@ -104,6 +105,7 @@ catch as e {
 }
 SC_ENTER := GetKeySC("Enter")
 DriverStatus := InterceptionStatus(AHI, AHIInitError, KbId, MouseId, StopRun)
+Target := TargetWindow(StopRun, SetStatus, () => Running)
 
 ; ---------------- 界面 ----------------
 g := Gui(, "Biubiu强化小工具")
@@ -111,12 +113,13 @@ g.SetFont("s10", "Microsoft YaHei UI")
 g.OnEvent("Close", (*) => ExitApp())
 
 ; 标题栏: 图标 + 名称
-TOP := 58 ; 标题栏高度, 下面所有控件整体下移这么多
+TOP := 98 ; 标题栏和窗口选择区高度
 if FileExist(IconFile)
 	g.Add("Picture", "x15 y8 w42 h42 " IconOpt, IconFile)
 g.SetFont("s16 Bold c303030")
 g.Add("Text", "x66 y12", "Biubiu强化小工具")
 g.SetFont("s10 Norm cDefault")
+Target.Attach(g, 58, 410, StartWindowPick)
 g.Add("Text", "x15 y" TOP - 4 " w400 h1 0x10") ; 分隔线
 
 ; 按钮先创建, 让窗口打开时焦点落在按钮上, 而不是热键框 (热键框一获得焦点就会开始录键)
@@ -201,6 +204,8 @@ return
 StartRun(mode, *) {
 	global Running
 	if Running
+		return
+	if !Target.EnsureActive()
 		return
 	if !DriverStatus.EnsureReady()
 		return
@@ -394,6 +399,8 @@ ClickPos(p, btn := 0) { ; btn: BTN_LEFT / BTN_RIGHT
 	Loop Max(ToInt(edClicks.Value), 1) {
 		if (A_Index > 1)
 			Sleep CLICK_GAP
+		if !CanSendInput()
+			return
 		AHI.SendMouseButtonEvent(MouseId, btn, 1)
 		Sleep HOLD_MS
 		AHI.SendMouseButtonEvent(MouseId, btn, 0)
@@ -411,6 +418,8 @@ PressEnter() {
 	Loop Max(ToInt(edClicks.Value), 1) {
 		if (A_Index > 1)
 			Sleep CLICK_GAP
+		if !CanSendInput()
+			return
 		AHI.SendKeyEvent(KbId, SC_ENTER, 1)
 		Sleep HOLD_MS
 		AHI.SendKeyEvent(KbId, SC_ENTER, 0)
@@ -422,6 +431,8 @@ PressEnter() {
 ; settle: 到位后再等多少毫秒 (点击前让游戏反应过来; 拖拽中途不需要)
 MoveTo(x, y, settle := 20) {
 	Loop 60 {
+		if !CanSendInput()
+			return
 		MouseGetPos(&cx, &cy)
 		dx := x - cx, dy := y - cy
 		if (dx = 0 && dy = 0)
@@ -438,10 +449,12 @@ MoveTo(x, y, settle := 20) {
 ; 左键按住 (x, y), 每次往上移 DRAG_STEP 像素, 一共拖 dist 像素后松开
 DragUp(x, y, dist) {
 	MoveTo(x, y)
+	if !CanSendInput()
+		return
 	AHI.SendMouseButtonEvent(MouseId, BTN_LEFT, 1)
 	Sleep DRAG_HOLD
 	moved := 0
-	while (moved < dist) {
+	while (CanSendInput() && moved < dist) {
 		moved := Min(moved + DRAG_STEP, dist)
 		MoveTo(x, y - moved, 0)
 		Sleep DRAG_DELAY
@@ -469,9 +482,11 @@ FindImageIn(file, x1, y1, x2, y2, &cx, &cy) {
 
 SleepCheck(ms) {
 	end := A_TickCount + ms
-	while (Running && A_TickCount < end)
+	while (CanSendInput() && A_TickCount < end)
 		Sleep Min(10, end - A_TickCount)
 }
+
+CanSendInput() => Running && Target.EnsureActive()
 
 ToInt(v) => IsInteger(Trim(v)) ? Integer(Trim(v)) : 0
 
@@ -491,13 +506,20 @@ SlotPos(i, mode := "enhance") {
 
 StartPick(name, *) {
 	global PickName := name
-	Hotkey("F9", DoPick, "On")
+	Target.picking := false
+	SetPickHotkey("On")
 	SetStatus("把鼠标移到「" CoordLabels[name] "」的位置, 按 F9 记录")
 }
 
 DoPick(*) {
 	global PickName
-	Hotkey("F9", "Off")
+	SetPickHotkey("Off")
+	if Target.picking {
+		Target.picking := false
+		MouseGetPos(, , &hwnd)
+		Target.Select(hwnd)
+		return
+	}
 	if (PickName = "")
 		return
 	MouseGetPos(&x, &y)
@@ -505,6 +527,22 @@ DoPick(*) {
 	Coords[PickName].y.Value := y
 	SetStatus(CoordLabels[PickName] " 坐标已设为 " x ", " y)
 	PickName := ""
+}
+
+StartWindowPick(*) {
+	global PickName := ""
+	StopRun()
+	Target.picking := true
+	SetPickHotkey("On")
+	SetStatus("把鼠标移到目标窗口，按 F9 选取（无需点击窗口）")
+}
+
+IsPicking(*) => Target.picking || PickName != ""
+
+SetPickHotkey(state) {
+	HotIf(IsPicking)
+	Hotkey("F9", DoPick, state)
+	HotIf()
 }
 
 ; 在屏幕上把所有坐标标出来 4 秒: 红 = 强化格子, 蓝 = 水晶, 紫 = 红宝, 橙 = 贩卖格子, 绿 = 其他坐标

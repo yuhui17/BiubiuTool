@@ -32,6 +32,7 @@ if !A_IsAdmin {
 
 #include Lib\AutoHotInterception.ahk
 #include Lib\InterceptionStatus.ahk
+#include Lib\TargetWindow.ahk
 
 SetWorkingDir A_ScriptDir
 ; 图标: exe 直接用自己内嵌的图标 (Icon1), 不释放成文件; 直接运行 .ahk 时用 icon.png
@@ -51,6 +52,8 @@ try AHI := AutoHotInterception()
 catch as e
 	AHIInitError := e.Message
 CfgFile := A_ScriptDir "\Biubiu按键小工具.ini"
+Profiles := []
+CurrentProfile := "默认"
 KEY_ROWS := 14
 MOUSE_ROWS := 4
 HOLD_MS := 30 ; 每次按下到松开的时间
@@ -69,6 +72,8 @@ CLICK_GAP := 80 ; "每次点击 N 下" 时, 每下之间间隔的毫秒
 SC_ENTER := GetKeySC("Enter") ; 贩卖的确认 = 按 Enter
 BTN_LEFT := 0
 BTN_RIGHT := 1
+
+LoadProfiles()
 
 Running := false ; 连点运行中
 Selling := false ; 自动贩卖运行中 (两者不能同时运行, 都要用鼠标)
@@ -93,6 +98,7 @@ catch as e {
 		AHIInitError := "查询 Interception 设备失败：" e.Message
 }
 DriverStatus := InterceptionStatus(AHI, AHIInitError, KbId, MouseId, StopAll)
+Target := TargetWindow(StopAll, SetStatus, () => Running || Selling)
 
 ; ---------------- 界面 ----------------
 g := Gui(, "Biubiu按键小工具")
@@ -100,12 +106,18 @@ g.SetFont("s10", "Microsoft YaHei UI")
 g.OnEvent("Close", (*) => ExitApp())
 
 ; 标题栏: 图标 + 名称
-TOP := 58 ; 标题栏高度, 下面所有控件整体下移这么多
+TOP := 98 ; 标题栏和窗口选择区高度
 if FileExist(IconFile)
 	g.Add("Picture", "x15 y8 w42 h42 " IconOpt, IconFile)
 g.SetFont("s16 Bold c303030")
 g.Add("Text", "x66 y12", "Biubiu按键小工具")
 g.SetFont("s10 Norm cDefault")
+g.Add("Text", "x390 y23", "配置:")
+ddlProfile := g.Add("DropDownList", "x425 y15 w92 Choose1", Profiles)
+ddlProfile.Text := CurrentProfile
+ddlProfile.OnEvent("Change", ProfileChanged)
+g.Add("Button", "x523 y15 w74 h26", "新增配置").OnEvent("Click", AddProfile)
+Target.Attach(g, 58, 600, StartWindowPick)
 g.Add("Text", "x15 y" TOP - 4 " w590 h1 0x10") ; 分隔线
 
 ; 按钮先创建, 让窗口打开时焦点落在按钮上, 而不是按键框 (按键框一获得焦点就会开始录键)
@@ -240,6 +252,8 @@ StartMacro(*) {
 	global Running, Jobs
 	if (Running || Selling)
 		return
+	if !Target.EnsureActive()
+		return
 	if !DriverStatus.EnsureReady()
 		return
 	errs := ""
@@ -275,9 +289,10 @@ StartMacro(*) {
 		return
 	}
 	Jobs := newJobs
+	for job in Jobs
+		job.fn := RunJob.Bind(job)
 	Running := true
 	for job in Jobs {
-		job.fn := RunJob.Bind(job)
 		SetTimer(job.fn, -1) ; 立即执行第一次
 	}
 	SetStatus("运行中…   按 " StopKey " 停止")
@@ -317,7 +332,7 @@ HotkeyStart(mode, toggles, *) {
 ; 按下后不在这里等待, 松开交给一次性定时器, 这样键盘和鼠标动作可以同时进行
 RunJob(job) {
 	global MouseBusy
-	if !Running
+	if (!Running || !CanSendInput())
 		return
 	hold := Min(HOLD_MS, job.int // 2) ; 间隔很短时缩短按住时间, 避免还没松开就又按下
 	if job.mouse {
@@ -329,12 +344,22 @@ RunJob(job) {
 		MouseBusy := true
 		if job.hasPos
 			MoveTo(job.x, job.y)
+		if !CanSendInput() {
+			MouseBusy := false
+			return
+		}
 		AHI.SendMouseButtonEvent(MouseId, job.btn, 1)
 		SetTimer(MouseRelease.Bind(job.btn), -hold)
 	} else {
-		for sc in job.codes
+		pressed := []
+		for sc in job.codes {
+			if !CanSendInput()
+				break
 			AHI.SendKeyEvent(KbId, sc, 1)
-		SetTimer(KeyRelease.Bind(job.codes), -hold)
+			pressed.Push(sc)
+		}
+		if pressed.Length
+			SetTimer(KeyRelease.Bind(pressed), -hold)
 	}
 	if Running
 		SetTimer(job.fn, -(job.int + (chkJitter.Value && job.jit > 0 ? Random(0, job.jit) : 0)))
@@ -356,6 +381,8 @@ KeyRelease(codes) {
 StartSell(*) {
 	global Selling
 	if (Running || Selling)
+		return
+	if !Target.EnsureActive()
 		return
 	if !DriverStatus.EnsureReady()
 		return
@@ -450,6 +477,8 @@ PressEnter() {
 	Loop Max(ToInt(edSellClicks.Value), 1) {
 		if (A_Index > 1)
 			Sleep CLICK_GAP
+		if !CanSendInput()
+			return
 		AHI.SendKeyEvent(KbId, SC_ENTER, 1)
 		Sleep HOLD_MS
 		AHI.SendKeyEvent(KbId, SC_ENTER, 0)
@@ -463,6 +492,8 @@ ClickPos(p, btn := 0) { ; btn: BTN_LEFT / BTN_RIGHT
 	Loop Max(ToInt(edSellClicks.Value), 1) {
 		if (A_Index > 1)
 			Sleep CLICK_GAP
+		if !CanSendInput()
+			return
 		AHI.SendMouseButtonEvent(MouseId, btn, 1)
 		Sleep HOLD_MS
 		AHI.SendMouseButtonEvent(MouseId, btn, 0)
@@ -472,9 +503,11 @@ ClickPos(p, btn := 0) { ; btn: BTN_LEFT / BTN_RIGHT
 ; 贩卖用的等待, 按停止键会立刻中断
 SleepSell(ms) {
 	end := A_TickCount + ms
-	while (Selling && A_TickCount < end)
+	while (Selling && CanSendInput() && A_TickCount < end)
 		Sleep Min(10, end - A_TickCount)
 }
+
+CanSendInput() => (Running || Selling) && Target.EnsureActive()
 
 ; 「不卖」的两格 (填 0 表示不跳过)
 IsSkipSlot(slot) => slot = ToInt(edSkip1.Value) || slot = ToInt(edSkip2.Value)
@@ -671,6 +704,8 @@ SaveScreenBmp(x, y, w, h, file) {
 ; 远距离每次走剩余距离的一半, 避免系统鼠标加速造成来回过冲; 最后逐像素修正
 MoveTo(x, y) {
 	Loop 60 {
+		if !CanSendInput()
+			return
 		MouseGetPos(&cx, &cy)
 		dx := x - cx, dy := y - cy
 		if (dx = 0 && dy = 0)
@@ -795,16 +830,23 @@ ApplyHotkeys() {
 		SetStatus("")
 }
 
-; target: {x: X 坐标框, y: Y 坐标框, label: 显示名称}
-StartPick(target, *) {
-	global PickTarget := target
-	Hotkey("F9", DoPick, "On")
-	SetStatus("把鼠标移到「" target.label "」的位置, 按 F9 记录坐标")
+; coords: {x: X 坐标框, y: Y 坐标框, label: 显示名称}
+StartPick(coords, *) {
+	global PickTarget := coords
+	Target.picking := false
+	SetPickHotkey("On")
+	SetStatus("把鼠标移到「" coords.label "」的位置, 按 F9 记录坐标")
 }
 
 DoPick(*) {
 	global PickTarget
-	Hotkey("F9", "Off")
+	SetPickHotkey("Off")
+	if Target.picking {
+		Target.picking := false
+		MouseGetPos(, , &hwnd)
+		Target.Select(hwnd)
+		return
+	}
 	if !PickTarget
 		return
 	MouseGetPos(&x, &y)
@@ -814,6 +856,22 @@ DoPick(*) {
 	PickTarget := 0
 }
 
+StartWindowPick(*) {
+	global PickTarget := 0
+	StopAll()
+	Target.picking := true
+	SetPickHotkey("On")
+	SetStatus("把鼠标移到目标窗口，按 F9 选取（无需点击窗口）")
+}
+
+IsPicking(*) => Target.picking || PickTarget
+
+SetPickHotkey(state) {
+	HotIf(IsPicking)
+	Hotkey("F9", DoPick, state)
+	HotIf()
+}
+
 SetStatus(text) {
 	if (text = "")
 		text := "点击按键框后按下要用的键。按 " StartKey " 开始连点 / " SellKey " 开始贩卖 / " StopKey " 停止"
@@ -821,72 +879,209 @@ SetStatus(text) {
 }
 
 ; ---------------- 配置 ----------------
-SaveConfig(*) {
-	ApplyHotkeys()
-	IniWrite(edStart.Value, CfgFile, "Main", "Start")
-	IniWrite(edSell.Value, CfgFile, "Main", "Sell")
-	IniWrite(edStop.Value, CfgFile, "Main", "Stop")
-	IniWrite(chkJitter.Value, CfgFile, "Main", "Jitter")
+LoadProfiles() {
+	global CfgFile, Profiles, CurrentProfile
+	Profiles := []
+	raw := FileExist(CfgFile) ? IniRead(CfgFile, "Profiles", "List", "") : ""
+	for name in StrSplit(raw, "|") {
+		name := Trim(name)
+		if (name != "" && !ProfileExists(name))
+			Profiles.Push(name)
+	}
+	if !Profiles.Length
+		Profiles.Push("默认")
+	current := FileExist(CfgFile) ? IniRead(CfgFile, "Profiles", "Current", "") : ""
+	if ProfileExists(current)
+		CurrentProfile := current
+	else
+		CurrentProfile := Profiles[1]
+}
+
+ProfileExists(name) {
+	global Profiles
+	for profile in Profiles
+		if (StrLower(profile) = StrLower(name))
+			return true
+	return false
+}
+
+ProfileSection(name, group) {
+	return "Profile." name "." group
+}
+
+SaveProfiles() {
+	global CfgFile, Profiles, CurrentProfile
+	list := ""
+	for name in Profiles
+		list .= (list = "" ? "" : "|") name
+	IniWrite(list, CfgFile, "Profiles", "List")
+	IniWrite(CurrentProfile, CfgFile, "Profiles", "Current")
+}
+
+SaveProfile(name) {
+	global CfgFile, edStart, edSell, edStop, chkJitter, KeyRows, MouseRows, SellCoordNames, SellCoords
+	main := ProfileSection(name, "Main")
+	IniWrite(edStart.Value, CfgFile, main, "Start")
+	IniWrite(edSell.Value, CfgFile, main, "Sell")
+	IniWrite(edStop.Value, CfgFile, main, "Stop")
+	IniWrite(chkJitter.Value, CfgFile, main, "Jitter")
 	for i, r in KeyRows
-		IniWrite(Format("{}|{}|{}|{}", r.chk.Value, r.key.Value, r.int.Value, r.jit.Value), CfgFile, "Keys", i)
+		IniWrite(Format("{}|{}|{}|{}", r.chk.Value, r.key.Value, r.int.Value, r.jit.Value), CfgFile, ProfileSection(name, "Keys"), i)
 	for i, r in MouseRows
-		IniWrite(Format("{}|{}|{}|{}|{}|{}", r.chk.Value, r.btn.Value, r.x.Value, r.y.Value, r.int.Value, r.jit.Value), CfgFile, "Mouse", i)
-	; 自动贩卖
-	for name in SellCoordNames
-		IniWrite(Trim(SellCoords[name].x.Value) "," Trim(SellCoords[name].y.Value), CfgFile, "SellCoords", name)
-	IniWrite(ToInt(edSellStep.Value), CfgFile, "Sell", "Step")
-	IniWrite(ToInt(edSellStart.Value), CfgFile, "Sell", "StartSlot")
-	IniWrite(ToInt(edSkip1.Value), CfgFile, "Sell", "Skip1")
-	IniWrite(ToInt(edSkip2.Value), CfgFile, "Sell", "Skip2")
-	IniWrite(chkSellP1.Value, CfgFile, "Sell", "Page1")
-	IniWrite(chkSellP2.Value, CfgFile, "Sell", "Page2")
-	IniWrite(ToInt(edSellTol.Value), CfgFile, "Sell", "Tolerance")
-	IniWrite(Max(ToInt(edSellClicks.Value), 1), CfgFile, "Sell", "Clicks")
+		IniWrite(Format("{}|{}|{}|{}|{}|{}", r.chk.Value, r.btn.Value, r.x.Value, r.y.Value, r.int.Value, r.jit.Value), CfgFile, ProfileSection(name, "Mouse"), i)
+	for coordName in SellCoordNames
+		IniWrite(Trim(SellCoords[coordName].x.Value) "," Trim(SellCoords[coordName].y.Value), CfgFile, ProfileSection(name, "SellCoords"), coordName)
+	IniWrite(ToInt(edSellStep.Value), CfgFile, ProfileSection(name, "Sell"), "Step")
+	IniWrite(ToInt(edSellStart.Value), CfgFile, ProfileSection(name, "Sell"), "StartSlot")
+	IniWrite(ToInt(edSkip1.Value), CfgFile, ProfileSection(name, "Sell"), "Skip1")
+	IniWrite(ToInt(edSkip2.Value), CfgFile, ProfileSection(name, "Sell"), "Skip2")
+	IniWrite(chkSellP1.Value, CfgFile, ProfileSection(name, "Sell"), "Page1")
+	IniWrite(chkSellP2.Value, CfgFile, ProfileSection(name, "Sell"), "Page2")
+	IniWrite(ToInt(edSellTol.Value), CfgFile, ProfileSection(name, "Sell"), "Tolerance")
+	IniWrite(Max(ToInt(edSellClicks.Value), 1), CfgFile, ProfileSection(name, "Sell"), "Clicks")
+}
+
+CopyProfile(from, to) {
+	global CfgFile, KEY_ROWS, MOUSE_ROWS, SellCoordNames
+	CopyProfileKeys(from, to, "Main", ["Start", "Sell", "Stop", "Jitter"])
+	keys := []
+	Loop KEY_ROWS
+		keys.Push(A_Index)
+	CopyProfileKeys(from, to, "Keys", keys)
+	keys := []
+	Loop MOUSE_ROWS
+		keys.Push(A_Index)
+	CopyProfileKeys(from, to, "Mouse", keys)
+	CopyProfileKeys(from, to, "SellCoords", SellCoordNames)
+	CopyProfileKeys(from, to, "Sell", ["Step", "StartSlot", "Skip1", "Skip2", "Page1", "Page2", "Tolerance", "Clicks"])
+}
+
+CopyProfileKeys(from, to, group, keys) {
+	global CfgFile
+	fromSection := ProfileSection(from, group)
+	toSection := ProfileSection(to, group)
+	for key in keys {
+		value := IniRead(CfgFile, fromSection, key, "")
+		if (value != "")
+			IniWrite(value, CfgFile, toSection, key)
+	}
+}
+
+ProfileChanged(ctrl, *) {
+	global CurrentProfile, Running, Selling
+	name := ctrl.Text
+	if (name = "" || name = CurrentProfile)
+		return
+	if (Running || Selling) {
+		ctrl.Text := CurrentProfile
+		SetStatus("任务运行中，暂时不能切换配置")
+		return
+	}
+	ApplyHotkeys()
+	SaveProfile(CurrentProfile)
+	CurrentProfile := name
+	SaveProfiles()
+	LoadConfig()
+	ApplyHotkeys()
+	SetStatus("已切换到配置: " CurrentProfile)
+}
+
+AddProfile(*) {
+	global Profiles, CurrentProfile, Running, Selling, ddlProfile
+	if (Running || Selling) {
+		SetStatus("任务运行中，暂时不能新增配置")
+		return
+	}
+	result := InputBox("请输入新配置名称:", "新增配置")
+	if (result.Result != "OK")
+		return
+	name := Trim(result.Value)
+	if (name = "" || StrLen(name) > 32 || RegExMatch(name, "[|=\r\n\[\]]")) {
+		MsgBox("名称不能为空，且不能包含 |、换行或方括号。", "Biubiu按键小工具", "Icon!")
+		return
+	}
+	if ProfileExists(name) {
+		MsgBox("这个配置已经存在。", "Biubiu按键小工具", "Icon!")
+		return
+	}
+	ApplyHotkeys()
+	SaveProfile(CurrentProfile)
+	CopyProfile(CurrentProfile, name)
+	Profiles.Push(name)
+	CurrentProfile := name
+	SaveProfiles()
+	ddlProfile.Add([name])
+	ddlProfile.Choose(Profiles.Length)
+	LoadConfig()
+	ApplyHotkeys()
+	SetStatus("已新增并切换到配置: " CurrentProfile)
+}
+
+SaveConfig(*) {
+	global CurrentProfile
+	ApplyHotkeys()
+	SaveProfile(CurrentProfile)
+	SaveProfiles()
 	SetStatus("设置已保存")
 }
 
 ; 贩卖坐标: 自己的配置里没有时, 沿用同文件夹 Biubiu强化小工具 的贩卖坐标 (同名)
-LoadSellCoords() {
+LoadSellCoords(profileName := "") {
+	global CfgFile, SellCoordNames, SellCoords
 	enhIni := A_ScriptDir "\Biubiu强化小工具.ini"
 	for name in SellCoordNames {
-		v := FileExist(CfgFile) ? IniRead(CfgFile, "SellCoords", name, "") : ""
+		v := ""
+		if (profileName != "")
+			v := IniRead(CfgFile, ProfileSection(profileName, "SellCoords"), name, "")
+		if (v = "")
+			v := FileExist(CfgFile) ? IniRead(CfgFile, "SellCoords", name, "") : ""
 		if (v = "" && FileExist(enhIni))
 			v := IniRead(enhIni, "Coords", name, "")
 		f := StrSplit(v, ",")
 		if (f.Length = 2)
 			SellCoords[name].x.Value := f[1], SellCoords[name].y.Value := f[2]
+		else
+			SellCoords[name].x.Value := "", SellCoords[name].y.Value := ""
 	}
 }
 
 LoadConfig(ctrl := 0, *) {
-	LoadSellCoords()
+	global CfgFile, CurrentProfile, edStart, edSell, edStop, edSellStep, edSellStart, edSkip1, edSkip2
+	global chkSellP1, chkSellP2, edSellTol, edSellClicks, chkJitter, KeyRows, MouseRows
 	if !FileExist(CfgFile) {
 		if ctrl
 			MsgBox("还没有保存过设置", "Biubiu按键小工具")
 		return
 	}
-	edStart.Value := IniRead(CfgFile, "Main", "Start", "F7")
-	edSell.Value := IniRead(CfgFile, "Main", "Sell", "F12")
-	edStop.Value := IniRead(CfgFile, "Main", "Stop", "F8")
-	edSellStep.Value := IniRead(CfgFile, "Sell", "Step", 300)
-	edSellStart.Value := IniRead(CfgFile, "Sell", "StartSlot", 1)
-	edSkip1.Value := IniRead(CfgFile, "Sell", "Skip1", 63)
-	edSkip2.Value := IniRead(CfgFile, "Sell", "Skip2", 64)
-	chkSellP1.Value := ToInt(IniRead(CfgFile, "Sell", "Page1", 1))
-	chkSellP2.Value := ToInt(IniRead(CfgFile, "Sell", "Page2", 1))
-	edSellTol.Value := IniRead(CfgFile, "Sell", "Tolerance", 30)
-	edSellClicks.Value := IniRead(CfgFile, "Sell", "Clicks", 1)
-	chkJitter.Value := ToInt(IniRead(CfgFile, "Main", "Jitter", 1))
+	profileMain := ProfileSection(CurrentProfile, "Main")
+	profileExists := IniRead(CfgFile, profileMain, "Start", "") != ""
+	main := profileExists ? profileMain : "Main"
+	sell := profileExists ? ProfileSection(CurrentProfile, "Sell") : "Sell"
+	edStart.Value := IniRead(CfgFile, main, "Start", "F7")
+	edSell.Value := IniRead(CfgFile, main, "Sell", "F12")
+	edStop.Value := IniRead(CfgFile, main, "Stop", "F8")
+	edSellStep.Value := IniRead(CfgFile, sell, "Step", 300)
+	edSellStart.Value := IniRead(CfgFile, sell, "StartSlot", 1)
+	edSkip1.Value := IniRead(CfgFile, sell, "Skip1", 63)
+	edSkip2.Value := IniRead(CfgFile, sell, "Skip2", 64)
+	chkSellP1.Value := ToInt(IniRead(CfgFile, sell, "Page1", 1))
+	chkSellP2.Value := ToInt(IniRead(CfgFile, sell, "Page2", 1))
+	edSellTol.Value := IniRead(CfgFile, sell, "Tolerance", 30)
+	edSellClicks.Value := IniRead(CfgFile, sell, "Clicks", 1)
+	chkJitter.Value := ToInt(IniRead(CfgFile, main, "Jitter", 1))
 	for i, r in KeyRows {
-		f := StrSplit(IniRead(CfgFile, "Keys", i, ""), "|")
+		keysSection := profileExists ? ProfileSection(CurrentProfile, "Keys") : "Keys"
+		f := StrSplit(IniRead(CfgFile, keysSection, i, ""), "|")
 		if (f.Length = 4)
 			r.chk.Value := ToInt(f[1]), r.key.Value := f[2], r.int.Value := f[3], r.jit.Value := f[4]
 	}
 	for i, r in MouseRows {
-		f := StrSplit(IniRead(CfgFile, "Mouse", i, ""), "|")
+		mouseSection := profileExists ? ProfileSection(CurrentProfile, "Mouse") : "Mouse"
+		f := StrSplit(IniRead(CfgFile, mouseSection, i, ""), "|")
 		if (f.Length = 6)
 			r.chk.Value := ToInt(f[1]), r.btn.Value := Max(ToInt(f[2]), 1), r.x.Value := f[3], r.y.Value := f[4], r.int.Value := f[5], r.jit.Value := f[6]
 	}
+	LoadSellCoords(profileExists ? CurrentProfile : "")
 	if ctrl {
 		ApplyHotkeys()
 		UpdateSlotEmptyPreview()
