@@ -5,7 +5,9 @@ Biubiu按键小工具 (基于 AutoHotInterception)
 - 鼠标行 X/Y 留空 = 在当前位置点击; 点 "取点" 后把鼠标移到目标按 F9 记录坐标
 - 自动贩卖 (另一个分页): 依次点 ITEM 1 / ITEM 2 页面, 逐格检查第 1~64 格,
   空格子跳过, 有东西就 右键 -> Enter 确认, 等格子变成空格子再换下一格
-- F7 开始连点 / F12 开始贩卖 / F8 停止 (可修改)
+- 自动药水 (第三个分页): 血条 / 蓝条上指定位置变成空血颜色 (POTION_COLOR) 就按吃红 / 吃蓝的按键;
+  只用键盘, 可以和连点 / 贩卖同时运行
+- F7 开始连点 / F12 开始贩卖 / F10 开关药水 / F8 全部停止 (可修改)
 - 所有输入都通过 Interception 驱动发送 (模拟硬件输入)
 */
 #Requires AutoHotkey v2.0
@@ -73,15 +75,30 @@ SC_ENTER := GetKeySC("Enter") ; 贩卖的确认 = 按 Enter
 BTN_LEFT := 0
 BTN_RIGHT := 1
 
+; 自动药水
+PotionNames := ["吃红", "吃蓝"]
+PotionDefaultKeys := ["F1", "F2"]
+POTION_COLOR := 0xAC978B ; 血条 / 蓝条空掉时的颜色: 侦测点变成这个颜色就吃药
+NUDGE_STEP := 1 ; X / Y 旁边 - / + 按钮每点一下移动的像素
+
 LoadProfiles()
 
 Running := false ; 连点运行中
 Selling := false ; 自动贩卖运行中 (两者不能同时运行, 都要用鼠标)
+Potioning := false ; 自动药水运行中 (只用键盘, 可以和上面两个同时运行)
+PotionJobs := []
+PotionMarkers := [0, 0] ; 屏幕上的药水侦测点标记 (勾「显示标记」时才创建)
+MARK_DX := 4, MARK_DY := 6 ; 侦测点 (小方框中心) 在标记窗口里的位置
+MARK_ON := "00E5FF" ; 药水开启中 (青色, 在红 / 蓝条上都看得清)
+MARK_OFF := "A0A0A0" ; 药水没开 / 这一行没勾 (灰色)
+MARK_HIT := "FF2D2D" ; 现在会吃药 (红色)
+PotionCfg := {tol: 20, cd: 1000}
 MouseBusy := false ; 鼠标正在移动/按下中, 其他鼠标动作要等它完成
 Jobs := []
 PickTarget := 0 ; 正在取点的坐标框 {x, y, label}
 StartKey := ""
 SellKey := ""
+PotionKey := ""
 StopKey := ""
 
 ; 使用第一个键盘 / 鼠标设备发送输入
@@ -98,7 +115,7 @@ catch as e {
 		AHIInitError := "查询 Interception 设备失败：" e.Message
 }
 DriverStatus := InterceptionStatus(AHI, AHIInitError, KbId, MouseId, StopAll)
-Target := TargetWindow(StopAll, SetStatus, () => Running || Selling)
+Target := TargetWindow(StopAll, SetStatus, () => Running || Selling || Potioning)
 
 ; ---------------- 界面 ----------------
 g := Gui(, "Biubiu按键小工具")
@@ -112,31 +129,34 @@ if FileExist(IconFile)
 g.SetFont("s16 Bold c303030")
 g.Add("Text", "x66 y12", "Biubiu按键小工具")
 g.SetFont("s10 Norm cDefault")
-g.Add("Text", "x390 y23", "配置:")
-ddlProfile := g.Add("DropDownList", "x425 y15 w92 Choose1", Profiles)
+g.Add("Text", "x305 y23", "配置:")
+ddlProfile := g.Add("DropDownList", "x340 y15 w100 Choose1", Profiles)
 ddlProfile.Text := CurrentProfile
 ddlProfile.OnEvent("Change", ProfileChanged)
-g.Add("Button", "x523 y15 w74 h26", "新增配置").OnEvent("Click", AddProfile)
+g.Add("Button", "x446 y15 w74 h26", "新增配置").OnEvent("Click", AddProfile)
+g.Add("Button", "x526 y15 w74 h26", "移除配置").OnEvent("Click", RemoveProfile)
 Target.Attach(g, 58, 600, StartWindowPick)
 g.Add("Text", "x15 y" TOP - 4 " w590 h1 0x10") ; 分隔线
 
 ; 按钮先创建, 让窗口打开时焦点落在按钮上, 而不是按键框 (按键框一获得焦点就会开始录键)
-btnSave := g.Add("Button", "x346 y" TOP + 11 " w80 h30", "保存设置")
+btnSave := g.Add("Button", "x408 y" TOP + 11 " w92 h30", "保存设置")
 btnSave.OnEvent("Click", SaveConfig)
-g.Add("Button", "x434 y" TOP + 11 " w80 h30", "读取配置").OnEvent("Click", LoadConfig)
-; 热键: 开始连点 / 开始贩卖 / 停止 (停止对两者都有效)
-g.Add("Text", "x20 y" TOP + 17, "连点")
-edStart := g.Add("Edit", "x56 y" TOP + 13 " w60 Center ReadOnly", "F7")
-g.Add("Text", "x126 y" TOP + 17, "贩卖")
-edSell := g.Add("Edit", "x162 y" TOP + 13 " w60 Center ReadOnly", "F12")
-g.Add("Text", "x232 y" TOP + 17, "停止")
-edStop := g.Add("Edit", "x268 y" TOP + 13 " w60 Center ReadOnly", "F8")
-for ed in [edStart, edSell, edStop]
+g.Add("Button", "x508 y" TOP + 11 " w92 h30", "读取配置").OnEvent("Click", LoadConfig)
+; 热键: 开始连点 / 开始贩卖 / 开关药水 / 停止 (停止对全部都有效)
+g.Add("Text", "x15 y" TOP + 17, "连点")
+edStart := g.Add("Edit", "x46 y" TOP + 13 " w58 Center ReadOnly", "F7")
+g.Add("Text", "x112 y" TOP + 17, "贩卖")
+edSell := g.Add("Edit", "x143 y" TOP + 13 " w58 Center ReadOnly", "F12")
+g.Add("Text", "x209 y" TOP + 17, "药水")
+edPotion := g.Add("Edit", "x240 y" TOP + 13 " w58 Center ReadOnly", "F10")
+g.Add("Text", "x306 y" TOP + 17, "停止")
+edStop := g.Add("Edit", "x337 y" TOP + 13 " w58 Center ReadOnly", "F8")
+for ed in [edStart, edSell, edPotion, edStop]
 	ed.OnEvent("Focus", CaptureKey.Bind(ed, btnSave))
 
-; 分页: 连点 / 自动贩卖
+; 分页: 连点 / 自动贩卖 / 自动药水
 BODY := TOP + 30 ; 分页标签的高度, 分页里的控件整体再下移这么多
-tabs := g.Add("Tab3", "x10 y" TOP + 50 " w600 h455", ["连点", "自动贩卖"])
+tabs := g.Add("Tab3", "x10 y" TOP + 50 " w600 h455", ["连点", "自动贩卖", "自动药水"])
 
 ; ===== 分页 1: 连点 =====
 tabs.UseTab(1)
@@ -236,6 +256,54 @@ g.Add("Text", "x24 y" BODY + 354 " w570 cGray"
 	, "流程: 依次点 ITEM 1 / ITEM 2 页面, 逐格检查第 1~64 格 (跳过「不卖」的两格):`n"
 	. "空格子直接跳过; 有东西就 右键 → Enter 确认, 等格子变成空格子再换下一格。")
 
+; ===== 分页 3: 自动药水 =====
+tabs.UseTab(3)
+g.Add("GroupBox", "x20 y" BODY + 52 " w580 h132", "侦测位置   (点「取点」后按 F9)")
+g.Add("Text", "x118 y" BODY + 76 " w48 Center", "X")
+g.Add("Text", "x216 y" BODY + 76 " w48 Center", "Y")
+g.Add("Text", "x354 y" BODY + 76 " w80 Center", "按键")
+g.Add("Text", "x446 y" BODY + 76 " w146 cGray", "变成这个颜色就吃")
+; 色块用 Progress (值 100 = 填满): Tab3 里的 Text 背景色不会显示
+g.Add("Progress", Format("x446 y{} w22 h24 c{:06X} Background{:06X}", BODY + 106, POTION_COLOR, POTION_COLOR), 100)
+g.Add("Text", "x474 y" BODY + 110 " cGray", FormatColor(POTION_COLOR))
+PotionRows := []
+for i, name in PotionNames {
+	y := BODY + 100 + (i - 1) * 38
+	PotionRows.Push(r := {
+		chk: g.Add("CheckBox", Format("x30 y{} w62", y + 3), name),
+		x: g.Add("Edit", Format("x118 y{} w48 Center", y)),
+		y: g.Add("Edit", Format("x216 y{} w48 Center", y)),
+		key: g.Add("Edit", Format("x354 y{} w80 Center ReadOnly", y), PotionDefaultKeys[i])
+	})
+	; X / Y 两边的 - / + 按钮: 每点一下移动 NUDGE_STEP 像素
+	for spec in [[96, "x", -1], [168, "x", 1], [194, "y", -1], [266, "y", 1]] {
+		btnNudge := g.Add("Button", Format("x{} y{} w20 h26", spec[1], y), spec[3] < 0 ? "-" : "+")
+		btnNudge.OnEvent("Click", NudgePotion.Bind(i, spec[2], spec[3] * NUDGE_STEP))
+	}
+	btnPick := g.Add("Button", Format("x294 y{} w52 h26", y), "取点")
+	btnPick.OnEvent("Click", StartPick.Bind({x: r.x, y: r.y, label: name " 侦测位置", row: r}))
+	r.x.OnEvent("Change", PotionPosChanged.Bind(i))
+	r.y.OnEvent("Change", PotionPosChanged.Bind(i))
+	r.key.OnEvent("Focus", CaptureKey.Bind(r.key, r.chk))
+}
+
+g.Add("GroupBox", "x20 y" BODY + 194 " w580 h64", "药水设置   (用上面的「药水」热键开关)")
+g.Add("Text", "x34 y" BODY + 222, "侦测间隔ms:")
+edPotionInt := g.Add("Edit", "x118 y" BODY + 218 " w56 Center Number", 100)
+g.Add("Text", "x196 y" BODY + 222, "颜色容差:")
+edPotionTol := g.Add("Edit", "x264 y" BODY + 218 " w44 Center Number", 20)
+g.Add("Text", "x330 y" BODY + 222, "吃药后等待ms:")
+edPotionCd := g.Add("Edit", "x428 y" BODY + 218 " w60 Center Number", 1000)
+chkPotionMark := g.Add("CheckBox", "x500 y" BODY + 221, "显示标记")
+chkPotionMark.OnEvent("Click", UpdateMarkers)
+
+g.Add("Text", "x24 y" BODY + 272 " w570 cGray"
+	, "用法: 在血条 / 蓝条上选一个点 (例如一半的位置), 点「取点」按 F9 记录位置。`n"
+	. "血 / 蓝掉到这个点以下时, 这里会变成空血颜色 " FormatColor(POTION_COLOR) ", 就会按吃药的键。`n"
+	. "勾「显示标记」会在屏幕上标出侦测点 (小方框中心), 拖动标签可以移动位置; 灰 = 关闭, 青 = 开启, 红 = 正在吃药。`n"
+	. "吃药后等待这么久才会再吃同一种药。`n"
+	. "药水只用键盘, 可以和连点 / 贩卖同时运行; 按药水键开关, 按停止键全部停止。")
+
 tabs.UseTab()
 txtStatus := g.Add("Text", "x15 y" TOP + 515 " w590 cGray")
 DriverStatus.Attach(g, TOP + 545, 590)
@@ -245,6 +313,8 @@ ApplyHotkeys()
 UpdateSlotEmptyPreview()
 SetStatus("")
 g.Show("w620 h" TOP + 615)
+OnMessage(0x201, MarkerMouseDown) ; WM_LBUTTONDOWN: 按住药水标记就拖动
+OnMessage(0x232, MarkerMoved) ; WM_EXITSIZEMOVE: 拖完更新坐标
 return
 
 ; ---------------- 运行 ----------------
@@ -308,19 +378,23 @@ StopMacro(*) {
 	SetStatus("已停止")
 }
 
-; 停止键: 连点和贩卖都停
+; 停止键: 连点 / 贩卖 / 药水 全部停止
 StopAll(*) {
 	global Selling
 	StopMacro()
 	Selling := false
+	StopPotion()
 }
 
 ; 开始键的热键回调 (mode: "macro" 连点 / "sell" 贩卖);
 ; 开始键和停止键设成同一个键时 (toggles), 运行中再按一次就停止
 HotkeyStart(mode, toggles, *) {
+	global Selling
 	if (Running || Selling) {
-		if toggles
-			StopAll()
+		if toggles {
+			StopMacro() ; 只停连点 / 贩卖, 药水继续
+			Selling := false
+		}
 		return
 	}
 	if (mode = "sell")
@@ -376,6 +450,230 @@ KeyRelease(codes) {
 	Loop codes.Length
 		AHI.SendKeyEvent(KbId, codes[codes.Length - A_Index + 1], 0)
 }
+
+; ---------------- 自动药水 ----------------
+TogglePotion(*) {
+	if Potioning {
+		StopPotion()
+		SetStatus("自动药水已停止")
+	} else {
+		StartPotion()
+	}
+}
+
+StartPotion() {
+	global Potioning, PotionJobs, PotionCfg
+	if Potioning
+		return
+	if !Target.EnsureActive()
+		return
+	if !DriverStatus.EnsureReady()
+		return
+	errs := ""
+	jobs := []
+	for i, r in PotionRows {
+		if !r.chk.Value
+			continue
+		name := PotionNames[i]
+		xs := Trim(r.x.Value), ys := Trim(r.y.Value)
+		if !(IsInteger(xs) && IsInteger(ys)) {
+			errs .= name ": 请先设置侦测位置`n"
+			continue
+		}
+		try codes := ParseKeys(r.key.Value)
+		catch as e {
+			errs .= name ": " e.Message "`n"
+			continue
+		}
+		jobs.Push({idx: i, name: name, x: Integer(xs), y: Integer(ys), codes: codes, next: 0})
+	}
+	if (errs != "") {
+		MsgBox(errs, "Biubiu按键小工具", "Icon!")
+		return
+	}
+	if !jobs.Length {
+		MsgBox("请至少勾选「吃红」或「吃蓝」", "Biubiu按键小工具")
+		return
+	}
+	PotionJobs := jobs
+	PotionCfg := {tol: ToInt(edPotionTol.Value), cd: ToInt(edPotionCd.Value)}
+	Potioning := true
+	SetTimer(PotionTick, Max(ToInt(edPotionInt.Value), 20))
+	SetStatus("自动药水运行中…   按 " PotionKey " 或 " StopKey " 停止")
+	ResetMarkers() ; 没勾的行保持「关闭」, 勾了的行马上由 PotionTick 变成「开启」
+	PotionTick()
+}
+
+StopPotion() {
+	global Potioning
+	if !Potioning
+		return
+	Potioning := false
+	SetTimer(PotionTick, 0)
+	ResetMarkers()
+}
+
+; 每次侦测: 读每个勾选位置的颜色, 变成空血颜色且过了等待时间就按键
+PotionTick() {
+	if !Potioning
+		return
+	if !Target.EnsureActive() ; 目标窗口不在前台 -> 全部停止
+		return
+	for job in PotionJobs {
+		hit := ColorNear(ScreenPixel(job.x, job.y), POTION_COLOR, PotionCfg.tol)
+		SetMarkerState(job.idx, true, hit)
+		if (hit && A_TickCount >= job.next) {
+			PressKeysAsync(job.codes)
+			job.next := A_TickCount + PotionCfg.cd
+		}
+	}
+}
+
+; 按下后交给定时器松开, 不阻塞其他任务
+PressKeysAsync(codes) {
+	pressed := []
+	for sc in codes {
+		AHI.SendKeyEvent(KbId, sc, 1)
+		pressed.Push(sc)
+	}
+	SetTimer(KeyRelease.Bind(pressed), -HOLD_MS)
+}
+
+; ---- 屏幕标记: 小方框中心 = 侦测点 (中心透明, 看得到底下的像素); 拖动标签可以移动 ----
+; 方框中心留空 (透明), 所以标记不会挡住侦测点, 不影响读颜色
+UpdateMarkers(*) {
+	for i, r in PotionRows {
+		xs := Trim(r.x.Value), ys := Trim(r.y.Value)
+		m := PotionMarkers[i]
+		if !(chkPotionMark.Value && IsInteger(xs) && IsInteger(ys)) {
+			if m
+				m.gui.Hide()
+			continue
+		}
+		if !m
+			PotionMarkers[i] := m := CreateMarker(i)
+		m.gui.Show(Format("x{} y{} w74 h15 NA", Integer(xs) - MARK_DX, Integer(ys) - MARK_DY))
+		if !m.shown {
+			WinSetTransColor("010101", m.gui)
+			m.shown := true
+		}
+	}
+}
+
+CreateMarker(i) {
+	; +E0x08000000 = 点击标记不会抢走游戏窗口的焦点 (否则药水会因为目标窗口失去焦点而停止)
+	mg := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08000000")
+	mg.BackColor := "010101"
+	mg.MarginX := 0, mg.MarginY := 0
+	mg.SetFont("s8 Bold", "Microsoft YaHei UI")
+	parts := []
+	; 9x9 的空心小方框 (框线 2px), 中心 (4, 6) 就是侦测点
+	for opt in ["x0 y2 w9 h2", "x0 y9 w9 h2", "x0 y2 w2 h9", "x7 y2 w2 h9"]
+		parts.Push(mg.Add("Text", opt " Background" MARK_OFF))
+	label := mg.Add("Text", "x12 y0 w62 h15 Center 0x200 c000000 Background" MARK_OFF, PotionNames[i] " 关闭")
+	parts.Push(label)
+	return {gui: mg, parts: parts, label: label, idx: i, on: false, hit: false, shown: false}
+}
+
+; 标记状态 (on = 这一行的药水正在运行, hit = 现在会吃药):
+;   没开: 灰色「关闭」     开启中: 青色「开启」/ 红色「吃药!」
+SetMarkerState(i, on, hit) {
+	m := PotionMarkers[i]
+	hit := on && hit
+	if (!m || (m.on = on && m.hit = hit))
+		return
+	m.on := on, m.hit := hit
+	for ctrl in m.parts {
+		ctrl.Opt("+Background" (hit ? MARK_HIT : on ? MARK_ON : MARK_OFF))
+		ctrl.Redraw()
+	}
+	m.label.Value := PotionNames[i] (hit ? " 吃药!" : on ? " 开启" : " 关闭")
+}
+
+; 全部标记设成「关闭」(开始时没勾的行 / 停止后)
+ResetMarkers() {
+	Loop PotionMarkers.Length
+		SetMarkerState(A_Index, false, false)
+}
+
+MarkerOf(hwnd) {
+	root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr") ; GA_ROOT
+	for m in PotionMarkers
+		if (m && m.gui.Hwnd = root)
+			return m
+	return 0
+}
+
+MarkerMouseDown(wParam, lParam, msg, hwnd) {
+	if !(m := MarkerOf(hwnd))
+		return
+	PostMessage(0xA1, 2, 0, , m.gui) ; WM_NCLBUTTONDOWN + HTCAPTION: 让系统帮忙拖动窗口
+	return 0
+}
+
+MarkerMoved(wParam, lParam, msg, hwnd) {
+	if !(m := MarkerOf(hwnd))
+		return
+	WinGetPos(&wx, &wy, , , m.gui)
+	x := wx + MARK_DX, y := wy + MARK_DY
+	r := PotionRows[m.idx]
+	r.x.Value := x
+	r.y.Value := y
+	PotionPosChanged(m.idx)
+	SetStatus(PotionNames[m.idx] " 侦测位置已移到 " x ", " y)
+}
+
+; X / Y 旁边的 - / + 按钮 (axis: "x" / "y")
+NudgePotion(i, axis, delta, *) {
+	r := PotionRows[i]
+	v := Trim(r.%axis%.Value)
+	if !IsInteger(v) {
+		SetStatus("请先「取点」设置" PotionNames[i] "的侦测位置")
+		return
+	}
+	r.%axis%.Value := Integer(v) + delta
+	PotionPosChanged(i)
+	SetStatus(PotionNames[i] " 侦测位置: " Trim(r.x.Value) ", " Trim(r.y.Value))
+}
+
+; 侦测位置改了 (输入 / - + / 拖动标记): 移动标记, 运行中也立刻用新位置
+PotionPosChanged(i, *) {
+	r := PotionRows[i]
+	xs := Trim(r.x.Value), ys := Trim(r.y.Value)
+	if (IsInteger(xs) && IsInteger(ys))
+		for job in PotionJobs
+			if (job.idx = i)
+				job.x := Integer(xs), job.y := Integer(ys)
+	UpdateMarkers()
+}
+
+; 读屏幕上 (x, y) 的颜色, 返回 0xRRGGBB。
+; 用 BitBlt 截 1x1 像素 (和找图 / 截空格子同一种方式): PixelGetColor 用的 GetPixel
+; 在 DirectX 游戏 / 虚拟机窗口里常常只会读到黑色 0x000000
+ScreenPixel(x, y) {
+	hdc := DllCall("GetDC", "Ptr", 0, "Ptr")
+	mdc := DllCall("CreateCompatibleDC", "Ptr", hdc, "Ptr")
+	bi := Buffer(40, 0) ; BITMAPINFOHEADER, 1x1, 32 位
+	NumPut("UInt", 40, "Int", 1, "Int", 1, "UShort", 1, "UShort", 32, bi)
+	hbm := DllCall("CreateDIBSection", "Ptr", mdc, "Ptr", bi, "UInt", 0, "Ptr*", &bits := 0, "Ptr", 0, "UInt", 0, "Ptr")
+	obm := DllCall("SelectObject", "Ptr", mdc, "Ptr", hbm, "Ptr")
+	DllCall("BitBlt", "Ptr", mdc, "Int", 0, "Int", 0, "Int", 1, "Int", 1, "Ptr", hdc, "Int", x, "Int", y, "UInt", 0x00CC0020) ; SRCCOPY
+	c := NumGet(bits, "UInt") & 0xFFFFFF ; 内存里是 B G R A, 按 UInt 读出来正好是 0xRRGGBB
+	DllCall("SelectObject", "Ptr", mdc, "Ptr", obm)
+	DllCall("DeleteObject", "Ptr", hbm)
+	DllCall("DeleteDC", "Ptr", mdc)
+	DllCall("ReleaseDC", "Ptr", 0, "Ptr", hdc)
+	return c
+}
+
+; 每个颜色通道 (R / G / B) 相差都不超过 tol 就算同一种颜色
+ColorNear(a, b, tol) {
+	return Abs((a >> 16 & 0xFF) - (b >> 16 & 0xFF)) <= tol
+		&& Abs((a >> 8 & 0xFF) - (b >> 8 & 0xFF)) <= tol
+		&& Abs((a & 0xFF) - (b & 0xFF)) <= tol
+}
+
+FormatColor(c) => Format("0x{:06X}", c)
 
 ; ---------------- 自动贩卖 ----------------
 StartSell(*) {
@@ -805,28 +1103,29 @@ ToHotkey(str) {
 
 ; ---------------- 热键 / 取点 ----------------
 ApplyHotkeys() {
-	global StartKey, SellKey, StopKey
-	s := Trim(edStart.Value), b := Trim(edSell.Value), t := Trim(edStop.Value)
-	if (s = StartKey && b = SellKey && t = StopKey)
+	global StartKey, SellKey, PotionKey, StopKey
+	s := Trim(edStart.Value), b := Trim(edSell.Value), p := Trim(edPotion.Value), t := Trim(edStop.Value)
+	if (s = StartKey && b = SellKey && p = PotionKey && t = StopKey)
 		return
-	if (s = b) {
-		MsgBox("连点和贩卖的开始键不能设成同一个键", "Biubiu按键小工具", "Icon!")
-		edStart.Value := StartKey, edSell.Value := SellKey, edStop.Value := StopKey
+	if (s = b || p = s || p = b || p = t) {
+		MsgBox("连点 / 贩卖 / 药水 的热键不能设成同一个键, 药水键也不能和停止键相同", "Biubiu按键小工具", "Icon!")
+		edStart.Value := StartKey, edSell.Value := SellKey, edPotion.Value := PotionKey, edStop.Value := StopKey
 		return
 	}
-	for k in [StartKey, SellKey, StopKey]
+	for k in [StartKey, SellKey, PotionKey, StopKey]
 		if (k != "")
 			try Hotkey(ToHotkey(k), "Off")
 	try {
 		Hotkey(ToHotkey(s), HotkeyStart.Bind("macro", s = t), "On")
 		Hotkey(ToHotkey(b), HotkeyStart.Bind("sell", b = t), "On")
+		Hotkey(ToHotkey(p), TogglePotion, "On")
 		if (t != s && t != b)
 			Hotkey(ToHotkey(t), StopAll, "On")
 	} catch as e {
 		MsgBox("热键设置无效: " e.Message, "Biubiu按键小工具", "Icon!")
 	}
-	StartKey := s, SellKey := b, StopKey := t
-	if (!Running && !Selling)
+	StartKey := s, SellKey := b, PotionKey := p, StopKey := t
+	if (!Running && !Selling && !Potioning)
 		SetStatus("")
 }
 
@@ -835,7 +1134,7 @@ StartPick(coords, *) {
 	global PickTarget := coords
 	Target.picking := false
 	SetPickHotkey("On")
-	SetStatus("把鼠标移到「" coords.label "」的位置, 按 F9 记录坐标")
+	SetStatus(coords.HasOwnProp("hint") ? coords.hint : "把鼠标移到「" coords.label "」的位置, 按 F9 记录坐标")
 }
 
 DoPick(*) {
@@ -852,6 +1151,8 @@ DoPick(*) {
 	MouseGetPos(&x, &y)
 	PickTarget.x.Value := x
 	PickTarget.y.Value := y
+	if PickTarget.HasOwnProp("row") ; 药水侦测位置: 更新屏幕标记
+		UpdateMarkers()
 	SetStatus(PickTarget.label " 坐标已设为 " x ", " y)
 	PickTarget := 0
 }
@@ -874,7 +1175,7 @@ SetPickHotkey(state) {
 
 SetStatus(text) {
 	if (text = "")
-		text := "点击按键框后按下要用的键。按 " StartKey " 开始连点 / " SellKey " 开始贩卖 / " StopKey " 停止"
+		text := "点击按键框后按下要用的键。" StartKey " 连点 / " SellKey " 贩卖 / " PotionKey " 开关药水 / " StopKey " 全部停止"
 	txtStatus.Value := text
 }
 
@@ -923,6 +1224,7 @@ SaveProfile(name) {
 	main := ProfileSection(name, "Main")
 	IniWrite(edStart.Value, CfgFile, main, "Start")
 	IniWrite(edSell.Value, CfgFile, main, "Sell")
+	IniWrite(edPotion.Value, CfgFile, main, "Potion")
 	IniWrite(edStop.Value, CfgFile, main, "Stop")
 	IniWrite(chkJitter.Value, CfgFile, main, "Jitter")
 	for i, r in KeyRows
@@ -939,11 +1241,17 @@ SaveProfile(name) {
 	IniWrite(chkSellP2.Value, CfgFile, ProfileSection(name, "Sell"), "Page2")
 	IniWrite(ToInt(edSellTol.Value), CfgFile, ProfileSection(name, "Sell"), "Tolerance")
 	IniWrite(Max(ToInt(edSellClicks.Value), 1), CfgFile, ProfileSection(name, "Sell"), "Clicks")
+	potion := ProfileSection(name, "Potion")
+	for i, r in PotionRows
+		IniWrite(Format("{}|{}|{}|{}", r.chk.Value, Trim(r.x.Value), Trim(r.y.Value), r.key.Value), CfgFile, potion, i)
+	IniWrite(ToInt(edPotionInt.Value), CfgFile, potion, "Interval")
+	IniWrite(ToInt(edPotionTol.Value), CfgFile, potion, "Tolerance")
+	IniWrite(ToInt(edPotionCd.Value), CfgFile, potion, "Cooldown")
 }
 
 CopyProfile(from, to) {
-	global CfgFile, KEY_ROWS, MOUSE_ROWS, SellCoordNames
-	CopyProfileKeys(from, to, "Main", ["Start", "Sell", "Stop", "Jitter"])
+	global CfgFile, KEY_ROWS, MOUSE_ROWS, SellCoordNames, PotionNames
+	CopyProfileKeys(from, to, "Main", ["Start", "Sell", "Potion", "Stop", "Jitter"])
 	keys := []
 	Loop KEY_ROWS
 		keys.Push(A_Index)
@@ -954,6 +1262,10 @@ CopyProfile(from, to) {
 	CopyProfileKeys(from, to, "Mouse", keys)
 	CopyProfileKeys(from, to, "SellCoords", SellCoordNames)
 	CopyProfileKeys(from, to, "Sell", ["Step", "StartSlot", "Skip1", "Skip2", "Page1", "Page2", "Tolerance", "Clicks"])
+	keys := ["Interval", "Tolerance", "Cooldown"]
+	Loop PotionNames.Length
+		keys.Push(A_Index)
+	CopyProfileKeys(from, to, "Potion", keys)
 }
 
 CopyProfileKeys(from, to, group, keys) {
@@ -968,11 +1280,11 @@ CopyProfileKeys(from, to, group, keys) {
 }
 
 ProfileChanged(ctrl, *) {
-	global CurrentProfile, Running, Selling
+	global CurrentProfile, Running, Selling, Potioning
 	name := ctrl.Text
 	if (name = "" || name = CurrentProfile)
 		return
-	if (Running || Selling) {
+	if (Running || Selling || Potioning) {
 		ctrl.Text := CurrentProfile
 		SetStatus("任务运行中，暂时不能切换配置")
 		return
@@ -987,8 +1299,8 @@ ProfileChanged(ctrl, *) {
 }
 
 AddProfile(*) {
-	global Profiles, CurrentProfile, Running, Selling, ddlProfile
-	if (Running || Selling) {
+	global Profiles, CurrentProfile, Running, Selling, Potioning, ddlProfile
+	if (Running || Selling || Potioning) {
 		SetStatus("任务运行中，暂时不能新增配置")
 		return
 	}
@@ -1015,6 +1327,41 @@ AddProfile(*) {
 	LoadConfig()
 	ApplyHotkeys()
 	SetStatus("已新增并切换到配置: " CurrentProfile)
+}
+
+RemoveProfile(*) {
+	global CfgFile, Profiles, CurrentProfile, Running, Selling, Potioning, ddlProfile
+	if (Running || Selling || Potioning) {
+		SetStatus("任务运行中，暂时不能移除配置")
+		return
+	}
+	if (Profiles.Length <= 1) {
+		SetStatus("至少需要保留一个配置，不能移除最后一个配置")
+		return
+	}
+	name := CurrentProfile
+	if (MsgBox("确定移除配置「" name "」吗？`n此配置的设置将被删除，无法撤销。", "移除配置", "YesNo Default2 Icon!") != "Yes")
+		return
+	if (Running || Selling || Potioning || CurrentProfile != name) {
+		SetStatus("任务或当前配置已变化，请重新移除配置")
+		return
+	}
+	try {
+		for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion"]
+			IniDelete(CfgFile, ProfileSection(name, group))
+	} catch as e {
+		MsgBox("移除配置失败：" e.Message, "Biubiu按键小工具", "Icon!")
+		return
+	}
+	Profiles.RemoveAt(ddlProfile.Value)
+	CurrentProfile := Profiles[1]
+	SaveProfiles()
+	ddlProfile.Delete()
+	ddlProfile.Add(Profiles)
+	ddlProfile.Choose(1)
+	LoadConfig()
+	ApplyHotkeys()
+	SetStatus("已移除配置: " name "，已切换到: " CurrentProfile)
 }
 
 SaveConfig(*) {
@@ -1059,6 +1406,7 @@ LoadConfig(ctrl := 0, *) {
 	sell := profileExists ? ProfileSection(CurrentProfile, "Sell") : "Sell"
 	edStart.Value := IniRead(CfgFile, main, "Start", "F7")
 	edSell.Value := IniRead(CfgFile, main, "Sell", "F12")
+	edPotion.Value := IniRead(CfgFile, main, "Potion", "F10")
 	edStop.Value := IniRead(CfgFile, main, "Stop", "F8")
 	edSellStep.Value := IniRead(CfgFile, sell, "Step", 300)
 	edSellStart.Value := IniRead(CfgFile, sell, "StartSlot", 1)
@@ -1082,6 +1430,16 @@ LoadConfig(ctrl := 0, *) {
 			r.chk.Value := ToInt(f[1]), r.btn.Value := Max(ToInt(f[2]), 1), r.x.Value := f[3], r.y.Value := f[4], r.int.Value := f[5], r.jit.Value := f[6]
 	}
 	LoadSellCoords(profileExists ? CurrentProfile : "")
+	potion := profileExists ? ProfileSection(CurrentProfile, "Potion") : "Potion"
+	for i, r in PotionRows {
+		f := StrSplit(IniRead(CfgFile, potion, i, ""), "|")
+		if (f.Length >= 4) ; 旧版多存了颜色和条件 (6 项), 按键在最后一项
+			r.chk.Value := ToInt(f[1]), r.x.Value := f[2], r.y.Value := f[3], r.key.Value := f[f.Length]
+	}
+	edPotionInt.Value := IniRead(CfgFile, potion, "Interval", 100)
+	edPotionTol.Value := IniRead(CfgFile, potion, "Tolerance", 20)
+	edPotionCd.Value := IniRead(CfgFile, potion, "Cooldown", 1000)
+	UpdateMarkers()
 	if ctrl {
 		ApplyHotkeys()
 		UpdateSlotEmptyPreview()
