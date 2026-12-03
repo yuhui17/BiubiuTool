@@ -999,19 +999,22 @@ SaveScreenBmp(x, y, w, h, file) {
 
 ; ---------------- 鼠标移动 ----------------
 ; 用 Interception 相对移动把鼠标移到屏幕坐标 (x, y)
-; 远距离每次走剩余距离的一半, 避免系统鼠标加速造成来回过冲; 最后逐像素修正
+; 每次都把剩余距离一步瞬移过去 (不是慢慢移动); 系统鼠标加速可能让落点偏一点, 偏了就再瞬移一次修正
+; 万一加速让它来回过冲, 几次之后改成逐像素收尾
 MoveTo(x, y) {
-	Loop 60 {
+	Loop 30 {
 		if !CanSendInput()
 			return
 		MouseGetPos(&cx, &cy)
 		dx := x - cx, dy := y - cy
 		if (dx = 0 && dy = 0)
-			return
-		mx := Abs(dx) > 2 ? Round(dx / 2) : (dx > 0) - (dx < 0)
-		my := Abs(dy) > 2 ? Round(dy / 2) : (dy > 0) - (dy < 0)
-		AHI.SendMouseMove(MouseId, mx, my)
-		Sleep 2
+			break
+		if (A_Index > 4) {
+			dx := (dx > 0) - (dx < 0)
+			dy := (dy > 0) - (dy < 0)
+		}
+		AHI.SendMouseMove(MouseId, dx, dy)
+		Sleep 5
 	}
 	Sleep 20
 }

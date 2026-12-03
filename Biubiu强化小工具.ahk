@@ -67,9 +67,8 @@ DETECT_MARGIN := 60 ; GEM / 空 只在侦测位置 ± (图片一半 + 这么多�
 SLOT_MARGIN := 8 ; 判断格子是否为空时, 只在格子中心 ± (图片一半 + 这么多像素) 内找, 避免找到隔壁格子
 HOLD_MS := 30 ; 每次点击按下到松开的时间
 CLICK_GAP := 80 ; "每次点击 N 下" 时, 每下之间间隔的毫秒
-DRAG_STEP := 50 ; 拖拽时每步移动的像素, 越大越快
-DRAG_DELAY := 2 ; 拖拽每步之间等待的毫秒, 越小越快
-DRAG_HOLD := 15 ; 拖拽按下后 / 松开前等待的毫秒
+DRAG_PRESS_HOLD := 150 ; 拖拽: 左键按下后先按住这么多毫秒, 确保游戏认到 "按住" 了才移动
+DRAG_RELEASE_HOLD := 80 ; 拖拽: 瞬移到上方后再按住这么多毫秒才松开
 BTN_LEFT := 0 ; AHI 鼠标按键代码
 BTN_RIGHT := 1
 TOTAL_SLOTS := 64 ; 背包 8x8, 水晶 / 红宝石所在的格子会被跳过
@@ -427,39 +426,38 @@ PressEnter() {
 }
 
 ; 用 Interception 相对移动把鼠标移到屏幕坐标 (x, y)
-; 远距离每次走剩余距离的一半, 避免系统鼠标加速造成来回过冲; 最后逐像素修正
+; 每次都把剩余距离一步瞬移过去 (不是慢慢移动); 系统鼠标加速可能让落点偏一点, 偏了就再瞬移一次修正
+; 万一加速让它来回过冲, 几次之后改成逐像素收尾
 ; settle: 到位后再等多少毫秒 (点击前让游戏反应过来; 拖拽中途不需要)
 MoveTo(x, y, settle := 20) {
-	Loop 60 {
+	Loop 30 {
 		if !CanSendInput()
 			return
 		MouseGetPos(&cx, &cy)
 		dx := x - cx, dy := y - cy
 		if (dx = 0 && dy = 0)
 			break
-		mx := Abs(dx) > 2 ? Round(dx / 2) : (dx > 0) - (dx < 0)
-		my := Abs(dy) > 2 ? Round(dy / 2) : (dy > 0) - (dy < 0)
-		AHI.SendMouseMove(MouseId, mx, my)
-		Sleep 2
+		if (A_Index > 4) {
+			dx := (dx > 0) - (dx < 0)
+			dy := (dy > 0) - (dy < 0)
+		}
+		AHI.SendMouseMove(MouseId, dx, dy)
+		Sleep 5
 	}
 	if settle
 		Sleep settle
 }
 
-; 左键按住 (x, y), 每次往上移 DRAG_STEP 像素, 一共拖 dist 像素后松开
+; 左键在 (x, y) 按住一段时间, 再用一次相对移动直接瞬移到上方 dist 像素处, 然后松开
 DragUp(x, y, dist) {
 	MoveTo(x, y)
 	if !CanSendInput()
 		return
 	AHI.SendMouseButtonEvent(MouseId, BTN_LEFT, 1)
-	Sleep DRAG_HOLD
-	moved := 0
-	while (CanSendInput() && moved < dist) {
-		moved := Min(moved + DRAG_STEP, dist)
-		MoveTo(x, y - moved, 0)
-		Sleep DRAG_DELAY
-	}
-	Sleep DRAG_HOLD
+	Sleep DRAG_PRESS_HOLD
+	if CanSendInput()
+		MoveTo(x, y - dist, 0) ; 一步瞬移到上方, 不逐步拖
+	Sleep DRAG_RELEASE_HOLD
 	AHI.SendMouseButtonEvent(MouseId, BTN_LEFT, 0)
 }
 
