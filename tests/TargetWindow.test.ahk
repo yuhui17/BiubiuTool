@@ -12,7 +12,7 @@ first := Gui(, "Biubiu target test")
 second := Gui(, "Biubiu target test")
 try {
 	target := TargetWindow(StopTask, SetStatus, () => running)
-	target.Attach(owner, 10, 400, (*) => 0)
+	target.Attach(owner, 10, 400)
 	Assert(!target.EnsureExists() && stops = 1, "未选取时阻止任务")
 	Assert(!target.Select(owner.Hwnd), "不能选取工具本身")
 	Assert(!target.Select(0), "不能选取无效窗口")
@@ -27,6 +27,7 @@ try {
 	WinActivate(first.Hwnd)
 	Assert(WinWaitActive(first.Hwnd, , 2), "激活目标测试窗口")
 	running := true
+	Assert(target.SelectActive() && target.hwnd = first.Hwnd, "开始时自动绑定前台窗口")
 	Assert(target.EnsureActive() && running, "目标窗口在前台时允许任务")
 	second.Show("w120 h80")
 	WinActivate(second.Hwnd)
@@ -49,9 +50,6 @@ try {
 	first.Minimize()
 	Assert(WinWaitNotActive(first.Hwnd, , 2), "最小化目标测试窗口")
 	Assert(!target.EnsureActive() && !running, "最小化目标窗口会停止任务")
-	target.picking := true
-	Assert(!target.EnsureExists(), "选取过程中禁止任务")
-	target.picking := false
 	target.pid += 1
 	Assert(!target.EnsureExists(), "不能使用不同进程的窗口句柄")
 	Assert(target.Select(first.Hwnd), "可以重新选取")

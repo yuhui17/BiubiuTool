@@ -2,10 +2,11 @@
 Biubiu强化小工具 (基于 AutoHotInterception)
 - 背包 8x8 共 64 格: 水晶 / 红宝石放在哪一格可以设置 (默认第 63 / 64 格), 其余格子是要强化的物品
 - 强化前先看格子是不是空格子, 是就跳过 (那一格没有道具)
-- 每一格的流程: 右键物品 -> 右键水晶 -> Enter -> 右键红宝 -> Enter -> OK -> Enter,
+- 每一格的流程: 右键物品 -> 右键水晶 -> 右键红宝 -> OK,
+  再侦测「确认框」图片, 还在就等它消失 (没截这张图就跳过这一步),
   然后等 GEM 图片出现, 从图片中心往上拖拽一段距离, 再换下一格
-- 自动贩卖: 逐格检查, 不是空格子就 右键 -> Enter 确认, 等格子变成空格子再换下一格; 本来就空的格子跳过
-- 确认都用 Enter 键 (不用坐标), "每次点击 N 下" 也会让 Enter 按 N 次
+- 自动贩卖: 逐格检查, 不是空格子就右键, 等格子变成空格子再换下一格; 本来就空的格子跳过
+- 确认都用 Enter 键 (不用坐标): 强化 / 贩卖运行期间每隔 N 毫秒 (界面可设) 自动按一次 Enter, 直到结束
 - 每次侦测图片前, 先把光标移到「鼠标停放位置」, 免得游戏里的光标 / 提示框挡住格子
 - 强化 / 贩卖都依次处理 ITEM 1 页、ITEM 2 页 (可勾选) 的第 1~64 格, 跳过水晶 / 红宝石那两格;
   强化和贩卖的页面按钮各有一组坐标
@@ -59,14 +60,17 @@ CfgFile := A_ScriptDir "\Biubiu强化小工具.ini"
 ; 强化完成后侦测位置会出现其中一种图: GEM (要往上拖走) 或 空 (直接下一格)
 ; 空格子: 背包格子里没有东西的样子; 强化用来跳过没道具的格子, 贩卖用来判断格子有没有东西 / 有没有卖掉
 Images := Map(
+	"confirm", {file: A_ScriptDir "\images\confirm.bmp", label: "确认框", use: "强化 (可选)"},
 	"gem", {file: A_ScriptDir "\images\gem.bmp", label: "GEM", use: "强化用"},
 	"empty", {file: A_ScriptDir "\images\empty.bmp", label: "空", use: "强化用"},
 	"slotEmpty", {file: A_ScriptDir "\images\slot_empty.bmp", label: "空格子", use: "强化 / 贩卖"}
 )
-DETECT_MARGIN := 60 ; GEM / 空 只在侦测位置 ± (图片一半 + 这么多像素) 内找
+DETECT_MARGIN := 60 ; GEM / 空 / 确认框 只在侦测位置 ± (图片一半 + 这么多像素) 内找
 SLOT_MARGIN := 8 ; 判断格子是否为空时, 只在格子中心 ± (图片一半 + 这么多像素) 内找, 避免找到隔壁格子
 HOLD_MS := 30 ; 每次点击按下到松开的时间
 CLICK_GAP := 80 ; "每次点击 N 下" 时, 每下之间间隔的毫秒
+ENTER_SPAM_MS := 100 ; 「Enter 每隔 N 毫秒按一次」的默认值 (强化 / 贩卖运行期间一直按, 直到结束)
+ENTER_MIN_MS := 50 ; Enter 间隔下限 (每次按住 HOLD_MS, 太小会按不过来)
 DRAG_PRESS_HOLD := 150 ; 拖拽: 左键按下后先按住这么多毫秒, 确保游戏认到 "按住" 了才移动
 DRAG_RELEASE_HOLD := 80 ; 拖拽: 瞬移到上方后再按住这么多毫秒才松开
 BTN_LEFT := 0 ; AHI 鼠标按键代码
@@ -80,8 +84,8 @@ SellKey := "" ; 开始贩卖
 StopKey := ""
 
 ; 确认强化 / 确认贩卖不用坐标, 改为按 Enter
-CoordNames := ["grid1", "grid64", "ok", "detect", "enh1", "enh2", "sellGrid1", "sellGrid64", "sell1", "sell2", "park"]
-CoordLabels := Map("grid1", "强化 第 1 格", "grid64", "强化 第 64 格", "ok", "OK", "detect", "GEM 侦测位置"
+CoordNames := ["grid1", "grid64", "ok", "confirm", "detect", "enh1", "enh2", "sellGrid1", "sellGrid64", "sell1", "sell2", "park"]
+CoordLabels := Map("grid1", "强化 第 1 格", "grid64", "强化 第 64 格", "ok", "OK", "confirm", "确认框侦测位置", "detect", "GEM 侦测位置"
 	, "enh1", "ITEM 1 (强化)", "enh2", "ITEM 2 (强化)", "sellGrid1", "贩卖 第 1 格", "sellGrid64", "贩卖 第 64 格"
 	, "sell1", "ITEM 1 (贩卖)", "sell2", "ITEM 2 (贩卖)", "park", "鼠标停放位置")
 ; 每种模式的背包格子 (第 1 格 / 第 64 格) 和页面按钮 (第 1 / 第 2 页) 坐标, 状态栏显示用的页名
@@ -118,13 +122,13 @@ if FileExist(IconFile)
 g.SetFont("s16 Bold c303030")
 g.Add("Text", "x66 y12", "Biubiu强化小工具")
 g.SetFont("s10 Norm cDefault")
-Target.Attach(g, 58, 410, StartWindowPick)
-g.Add("Text", "x15 y" TOP - 4 " w400 h1 0x10") ; 分隔线
+Target.Attach(g, 58, 410)
+g.Add("Text", "x15 y" TOP - 4 " w810 h1 0x10") ; 分隔线
 
 ; 按钮先创建, 让窗口打开时焦点落在按钮上, 而不是热键框 (热键框一获得焦点就会开始录键)
-btnSave := g.Add("Button", "x252 y12 w76 h30", "保存设置")
+btnSave := g.Add("Button", "x662 y12 w76 h30", "保存设置")
 btnSave.OnEvent("Click", SaveConfig)
-g.Add("Button", "x334 y12 w76 h30", "读取配置").OnEvent("Click", LoadConfig)
+g.Add("Button", "x744 y12 w76 h30", "读取配置").OnEvent("Click", LoadConfig)
 ; 热键: 开始强化 / 开始贩卖 / 停止
 g.Add("Text", "x20 y" TOP + 17, "强化")
 edStart := g.Add("Edit", "x56 y" TOP + 13 " w60 Center ReadOnly", "F7")
@@ -135,8 +139,10 @@ edStop := g.Add("Edit", "x308 y" TOP + 13 " w60 Center ReadOnly", "F8")
 for ed in [edStart, edSell, edStop]
 	ed.OnEvent("Focus", CaptureKey.Bind(ed, btnSave))
 
+; 左栏: 坐标;  右栏 (x 再加 RX): 侦测图片 + 流程设置
+RX := 410
 ; 坐标
-g.Add("GroupBox", "x10 y" TOP + 52 " w400 h362", "坐标设置   (点「取点」后, 鼠标移到目标位置按 F9)")
+g.Add("GroupBox", "x10 y" TOP + 52 " w400 h" CoordNames.Length * 30 + 32, "坐标设置   (点「取点」后, 鼠标移到目标位置按 F9)")
 Coords := Map()
 for i, name in CoordNames {
 	y := TOP + 78 + (i - 1) * 30
@@ -151,51 +157,57 @@ g.Add("Button", Format("x340 y{} w62 h27", TOP + 78), "检查").OnEvent("Click",
 g.Add("Text", Format("x340 y{} w64 cGray", TOP + 112), "在屏幕上`n标出所有`n坐标 4 秒")
 
 ; 侦测图片: 每张一行 (截图按钮 / 预览 / 状态 / 用途)
-g.Add("GroupBox", "x10 y" TOP + 422 " w400 h142", "侦测图片")
-for i, key in ["gem", "empty", "slotEmpty"] {
-	y := TOP + 446 + (i - 1) * 38
-	g.Add("Button", Format("x24 y{} w100 h30", y), "截图 " Images[key].label).OnEvent("Click", ShotImage.Bind(key))
-	Images[key].pic := g.Add("Picture", Format("x134 y{} w34 h34 Border", y - 2))
-	Images[key].txt := g.Add("Text", Format("x176 y{} w120", y + 6), "未截图")
-	g.Add("Text", Format("x320 y{} w80 cGray", y + 6), Images[key].use)
+IMG_TOP := TOP + 52
+ImageKeys := ["confirm", "gem", "empty", "slotEmpty"]
+g.Add("GroupBox", "x" RX + 10 " y" IMG_TOP " w400 h" ImageKeys.Length * 38 + 28, "侦测图片")
+for i, key in ImageKeys {
+	y := IMG_TOP + 24 + (i - 1) * 38
+	g.Add("Button", Format("x{} y{} w100 h30", RX + 24, y), "截图 " Images[key].label).OnEvent("Click", ShotImage.Bind(key))
+	Images[key].pic := g.Add("Picture", Format("x{} y{} w34 h34 Border", RX + 134, y - 2))
+	Images[key].txt := g.Add("Text", Format("x{} y{} w120", RX + 176, y + 6), "未截图")
+	g.Add("Text", Format("x{} y{} w80 cGray", RX + 320, y + 6), Images[key].use)
 }
 
 ; 流程 (强化 / 贩卖共用)
-g.Add("GroupBox", "x10 y" TOP + 572 " w400 h188", "流程设置   (强化 / 贩卖共用)")
-g.Add("Text", "x24 y" TOP + 600, "每步间隔ms:")
-edStep := g.Add("Edit", "x110 y" TOP + 596 " w60 Center Number", 300)
-g.Add("Text", "x190 y" TOP + 600, "从第几格开始:")
-edStartSlot := g.Add("Edit", "x284 y" TOP + 596 " w44 Center Number", 1)
-g.Add("Text", "x334 y" TOP + 600 " cGray", "(1-64)")
-g.Add("Text", "x24 y" TOP + 634, "水晶在第")
-edCrystal := g.Add("Edit", "x82 y" TOP + 630 " w44 Center Number", 63)
-g.Add("Text", "x130 y" TOP + 634, "格")
-g.Add("Text", "x160 y" TOP + 634, "红宝在第")
-edRuby := g.Add("Edit", "x218 y" TOP + 630 " w44 Center Number", 64)
-g.Add("Text", "x266 y" TOP + 634, "格")
-g.Add("Text", "x292 y" TOP + 634 " cGray", "(这两格不处理)")
-g.Add("Text", "x24 y" TOP + 666, "页面:")
-chkP1 := g.Add("CheckBox", "x100 y" TOP + 664 " Checked", "ITEM 1")
-chkP2 := g.Add("CheckBox", "x180 y" TOP + 664 " Checked", "ITEM 2")
-g.Add("Text", "x260 y" TOP + 666 " cGray", "空格子会自动跳过")
-g.Add("Text", "x24 y" TOP + 698, "拖拽距离:")
-edDrag := g.Add("Edit", "x100 y" TOP + 694 " w60 Center Number", 100)
-g.Add("Text", "x166 y" TOP + 698 " cGray", "像素 (GEM 往上拖)")
-g.Add("Text", "x290 y" TOP + 698, "找图容差:")
-edTol := g.Add("Edit", "x356 y" TOP + 694 " w44 Center Number", 30)
-g.Add("Text", "x24 y" TOP + 730, "每次点击")
-edClicks := g.Add("Edit", "x82 y" TOP + 726 " w44 Center Number", 1)
-g.Add("Text", "x130 y" TOP + 730, "下")
-g.Add("Text", "x150 y" TOP + 730 " cGray", "(含 Enter 确认; 虚拟机漏点可设 2~3)")
+FLOW := IMG_TOP + ImageKeys.Length * 38 + 36 ; 流程设置区的顶部 (下面的 y 相对它)
+g.Add("GroupBox", "x" RX + 10 " y" FLOW " w400 h188", "流程设置   (强化 / 贩卖共用)")
+g.Add("Text", "x" RX + 24 " y" FLOW + 28, "每步间隔ms:")
+edStep := g.Add("Edit", "x" RX + 110 " y" FLOW + 24 " w60 Center Number", 300)
+g.Add("Text", "x" RX + 190 " y" FLOW + 28, "从第几格开始:")
+edStartSlot := g.Add("Edit", "x" RX + 284 " y" FLOW + 24 " w44 Center Number", 1)
+g.Add("Text", "x" RX + 334 " y" FLOW + 28 " cGray", "(1-64)")
+g.Add("Text", "x" RX + 24 " y" FLOW + 62, "水晶在第")
+edCrystal := g.Add("Edit", "x" RX + 82 " y" FLOW + 58 " w44 Center Number", 63)
+g.Add("Text", "x" RX + 130 " y" FLOW + 62, "格")
+g.Add("Text", "x" RX + 160 " y" FLOW + 62, "红宝在第")
+edRuby := g.Add("Edit", "x" RX + 218 " y" FLOW + 58 " w44 Center Number", 64)
+g.Add("Text", "x" RX + 266 " y" FLOW + 62, "格")
+g.Add("Text", "x" RX + 292 " y" FLOW + 62 " cGray", "(这两格不处理)")
+g.Add("Text", "x" RX + 24 " y" FLOW + 94, "页面:")
+chkP1 := g.Add("CheckBox", "x" RX + 100 " y" FLOW + 92 " Checked", "ITEM 1")
+chkP2 := g.Add("CheckBox", "x" RX + 180 " y" FLOW + 92 " Checked", "ITEM 2")
+g.Add("Text", "x" RX + 260 " y" FLOW + 94 " cGray", "空格子会自动跳过")
+g.Add("Text", "x" RX + 24 " y" FLOW + 126, "拖拽距离:")
+edDrag := g.Add("Edit", "x" RX + 100 " y" FLOW + 122 " w60 Center Number", 100)
+g.Add("Text", "x" RX + 166 " y" FLOW + 126 " cGray", "像素 (GEM 往上拖)")
+g.Add("Text", "x" RX + 290 " y" FLOW + 126, "找图容差:")
+edTol := g.Add("Edit", "x" RX + 356 " y" FLOW + 122 " w44 Center Number", 30)
+g.Add("Text", "x" RX + 24 " y" FLOW + 158, "每次点击")
+edClicks := g.Add("Edit", "x" RX + 82 " y" FLOW + 154 " w44 Center Number", 1)
+g.Add("Text", "x" RX + 130 " y" FLOW + 158, "下")
+g.Add("Text", "x" RX + 170 " y" FLOW + 158, "Enter 每隔")
+edEnterMs := g.Add("Edit", "x" RX + 246 " y" FLOW + 154 " w54 Center Number", ENTER_SPAM_MS)
+g.Add("Text", "x" RX + 306 " y" FLOW + 158, "毫秒按一次")
 
-txtStatus := g.Add("Text", "x15 y" TOP + 770 " w400 cGray")
-DriverStatus.Attach(g, TOP + 800, 390)
+BOTTOM := TOP + CoordNames.Length * 30 + 96 ; 左栏坐标区下方
+txtStatus := g.Add("Text", "x15 y" BOTTOM " w810 cGray")
+DriverStatus.Attach(g, BOTTOM + 28, 800)
 
 LoadConfig()
 ApplyHotkeys()
 UpdatePreviews()
 SetStatus("")
-g.Show("w420 h" TOP + 870)
+g.Show("w830 h" BOTTOM + 100)
 return
 
 ; ---------------- 运行 ----------------
@@ -203,6 +215,8 @@ return
 StartRun(mode, *) {
 	global Running
 	if Running
+		return
+	if !Target.SelectActive() ; 开始时自动绑定当前前台窗口
 		return
 	if !Target.EnsureActive()
 		return
@@ -213,12 +227,27 @@ StartRun(mode, *) {
 		return
 	}
 	Running := true
+	SetTimer(SpamEnter, ToInt(edEnterMs.Value)) ; 运行期间持续按 Enter, 所有确认框都靠它
 	SetTimer(mode = "sell" ? RunSell : RunEnhance, -1)
 }
 
 StopRun(*) {
 	global Running
 	Running := false
+	SetTimer(SpamEnter, 0)
+}
+
+; 运行期间由计时器反复调用: 按一下 Enter; 停止后自己关掉计时器
+SpamEnter() {
+	if !Running {
+		SetTimer(SpamEnter, 0)
+		return
+	}
+	if !CanSendInput()
+		return
+	AHI.SendKeyEvent(KbId, SC_ENTER, 1)
+	Sleep HOLD_MS
+	AHI.SendKeyEvent(KbId, SC_ENTER, 0)
 }
 
 ; 开始键的热键回调; 开始键和停止键设成同一个键时 (toggles), 运行中再按一次就停止
@@ -244,6 +273,8 @@ Validate(mode) {
 	for key in (mode = "sell" ? ["slotEmpty"] : ["gem", "empty", "slotEmpty"])
 		if !FileExist(Images[key].file)
 			return "请先截图「" Images[key].label "」图片"
+	if (mode = "enhance" && FileExist(Images["confirm"].file) && !HasCoord("confirm"))
+		return "已截图「确认框」, 请先设置坐标: " CoordLabels["confirm"]
 	s := ToInt(edStartSlot.Value)
 	if (s < 1 || s > TOTAL_SLOTS)
 		return "从第几格开始 要填 1 到 " TOTAL_SLOTS
@@ -252,6 +283,8 @@ Validate(mode) {
 		return "水晶 / 红宝所在的格子要填 1 到 " TOTAL_SLOTS
 	if (c = r)
 		return "水晶和红宝不能在同一格"
+	if (ToInt(edEnterMs.Value) < ENTER_MIN_MS)
+		return "Enter 间隔至少要 " ENTER_MIN_MS " 毫秒"
 	return ""
 }
 
@@ -274,7 +307,7 @@ SwitchPage(mode, pg) {
 	ClickPos(GetCoord(PageCoords[mode][pg]))
 }
 
-; 自动贩卖: 每页第 1~64 格 (跳过水晶 / 红宝格), 不是空格子就 右键 -> Enter 确认, 等格子变成空格子再换下一格
+; 自动贩卖: 每页第 1~64 格 (跳过水晶 / 红宝格), 不是空格子就右键 (Enter 由 SpamEnter 持续按), 等格子变成空格子再换下一格
 RunSell() {
 	global Running
 	step := ToInt(edStep.Value)
@@ -291,9 +324,7 @@ RunSell() {
 				ParkMouse() ; 侦测前先把光标移开, 免得挡住格子
 				if (!IsMaterialSlot(slot) && !SlotIsEmpty(p)) {
 					SetStatus(where " / " TOTAL_SLOTS ":  贩卖中…   (按 " StopKey " 停止)")
-					ClickPos(p, BTN_RIGHT)
-					SleepCheck(step)
-					PressEnter()
+					ClickPos(p, BTN_RIGHT) ; 确认框由 SpamEnter 持续按 Enter 处理
 					SleepCheck(step)
 					ParkMouse() ; 右键后光标还停在格子上, 移开再等格子变空
 					SetStatus(where " / " TOTAL_SLOTS ":  等待格子变空…   (按 " StopKey " 停止)")
@@ -343,16 +374,25 @@ RunEnhance() {
 					continue
 				}
 				SetStatus(where " / " TOTAL_SLOTS ":  强化中…   (按 " StopKey " 停止)")
-				; 物品 / 水晶 / 红宝用右键, OK 用左键, 确认 = 按 Enter ("enter")
-				for act in [[p, BTN_RIGHT], [crystal, BTN_RIGHT], "enter", [ruby, BTN_RIGHT]
-					, "enter", [ok, BTN_LEFT], "enter"] {
+				; 物品 / 水晶 / 红宝用右键, OK 用左键; 中间的确认框由 SpamEnter 持续按 Enter 处理
+				for act in [[p, BTN_RIGHT], [crystal, BTN_RIGHT], [ruby, BTN_RIGHT], [ok, BTN_LEFT]] {
 					if !Running
 						break
-					if (act = "enter")
-						PressEnter()
-					else
-						ClickPos(act[1], act[2])
+					ClickPos(act[1], act[2])
 					SleepCheck(step)
+				}
+				if !Running
+					break
+				; 确认框还在就等它消失 (Enter 一直在按)
+				if FileExist(Images["confirm"].file) {
+					ParkMouse() ; 先把光标移开, 免得挡住确认框
+					c := GetCoord("confirm")
+					while (Running && FindImageAround(Images["confirm"].file, c.x, c.y, DETECT_MARGIN, &qx, &qy)) {
+						SetStatus(where " / " TOTAL_SLOTS ":  确认框还在, 等 Enter 关掉它…   (按 " StopKey " 停止)")
+						SleepCheck(100)
+					}
+					if !Running
+						break
 				}
 				; 等到侦测到 GEM 或 空 其中一张图 (先把光标移开, 免得挡住侦测位置)
 				ParkMouse()
@@ -410,19 +450,6 @@ ClickPos(p, btn := 0) { ; btn: BTN_LEFT / BTN_RIGHT
 ParkMouse() {
 	p := GetCoord("park")
 	MoveTo(p.x, p.y)
-}
-
-; 确认 = 按 Enter, 次数同 "每次点击" 的设定
-PressEnter() {
-	Loop Max(ToInt(edClicks.Value), 1) {
-		if (A_Index > 1)
-			Sleep CLICK_GAP
-		if !CanSendInput()
-			return
-		AHI.SendKeyEvent(KbId, SC_ENTER, 1)
-		Sleep HOLD_MS
-		AHI.SendKeyEvent(KbId, SC_ENTER, 0)
-	}
 }
 
 ; 用 Interception 相对移动把鼠标移到屏幕坐标 (x, y)
@@ -504,7 +531,6 @@ SlotPos(i, mode := "enhance") {
 
 StartPick(name, *) {
 	global PickName := name
-	Target.picking := false
 	SetPickHotkey("On")
 	SetStatus("把鼠标移到「" CoordLabels[name] "」的位置, 按 F9 记录")
 }
@@ -512,12 +538,6 @@ StartPick(name, *) {
 DoPick(*) {
 	global PickName
 	SetPickHotkey("Off")
-	if Target.picking {
-		Target.picking := false
-		MouseGetPos(, , &hwnd)
-		Target.Select(hwnd)
-		return
-	}
 	if (PickName = "")
 		return
 	MouseGetPos(&x, &y)
@@ -527,15 +547,7 @@ DoPick(*) {
 	PickName := ""
 }
 
-StartWindowPick(*) {
-	global PickName := ""
-	StopRun()
-	Target.picking := true
-	SetPickHotkey("On")
-	SetStatus("把鼠标移到目标窗口，按 F9 选取（无需点击窗口）")
-}
-
-IsPicking(*) => Target.picking || PickName != ""
+IsPicking(*) => PickName != ""
 
 SetPickHotkey(state) {
 	HotIf(IsPicking)
@@ -572,7 +584,7 @@ ShowCoords(*) {
 		}
 		marks += 64
 	}
-	for name in ["ok", "detect", "enh1", "enh2", "sell1", "sell2", "park"] {
+	for name in ["ok", "confirm", "detect", "enh1", "enh2", "sell1", "sell2", "park"] {
 		if HasCoord(name) {
 			p := GetCoord(name)
 			Mark(ov, p.x - vx, p.y - vy, "30D030", CoordLabels[name])
@@ -613,10 +625,11 @@ ShotImage(key, *) {
 	g.Show()
 	if !r
 		return
-	; GEM / 空 截图时, 侦测位置还没设置就默认用截图区域的中心
-	if ((key = "gem" || key = "empty") && !HasCoord("detect")) {
-		Coords["detect"].x.Value := r.x + r.w // 2
-		Coords["detect"].y.Value := r.y + r.h // 2
+	; GEM / 空 / 确认框 截图时, 对应的侦测位置还没设置就默认用截图区域的中心
+	pos := (key = "confirm") ? "confirm" : (key = "gem" || key = "empty") ? "detect" : ""
+	if (pos != "" && !HasCoord(pos)) {
+		Coords[pos].x.Value := r.x + r.w // 2
+		Coords[pos].y.Value := r.y + r.h // 2
 	}
 	UpdatePreviews()
 	SetStatus("「" img.label "」图片已保存")
@@ -834,6 +847,7 @@ SaveConfig(*) {
 	IniWrite(ToInt(edCrystal.Value), CfgFile, "Main", "CrystalSlot")
 	IniWrite(ToInt(edRuby.Value), CfgFile, "Main", "RubySlot")
 	IniWrite(Max(ToInt(edClicks.Value), 1), CfgFile, "Main", "Clicks")
+	IniWrite(Max(ToInt(edEnterMs.Value), ENTER_MIN_MS), CfgFile, "Main", "EnterMs")
 	IniWrite(chkP1.Value, CfgFile, "Main", "Page1")
 	IniWrite(chkP2.Value, CfgFile, "Main", "Page2")
 	for name in CoordNames
@@ -857,6 +871,7 @@ LoadConfig(ctrl := 0, *) {
 	edCrystal.Value := IniRead(CfgFile, "Main", "CrystalSlot", 63)
 	edRuby.Value := IniRead(CfgFile, "Main", "RubySlot", 64)
 	edClicks.Value := IniRead(CfgFile, "Main", "Clicks", 1)
+	edEnterMs.Value := IniRead(CfgFile, "Main", "EnterMs", ENTER_SPAM_MS)
 	chkP1.Value := ToInt(IniRead(CfgFile, "Main", "Page1", 1))
 	chkP2.Value := ToInt(IniRead(CfgFile, "Main", "Page2", 1))
 	for name in CoordNames {

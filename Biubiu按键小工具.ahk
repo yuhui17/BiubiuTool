@@ -135,7 +135,7 @@ ddlProfile.Text := CurrentProfile
 ddlProfile.OnEvent("Change", ProfileChanged)
 g.Add("Button", "x446 y15 w74 h26", "新增配置").OnEvent("Click", AddProfile)
 g.Add("Button", "x526 y15 w74 h26", "移除配置").OnEvent("Click", RemoveProfile)
-Target.Attach(g, 58, 600, StartWindowPick)
+Target.Attach(g, 58, 600)
 g.Add("Text", "x15 y" TOP - 4 " w590 h1 0x10") ; 分隔线
 
 ; 按钮先创建, 让窗口打开时焦点落在按钮上, 而不是按键框 (按键框一获得焦点就会开始录键)
@@ -322,6 +322,8 @@ StartMacro(*) {
 	global Running, Jobs
 	if (Running || Selling)
 		return
+	if !Target.SelectActive() ; 开始时自动绑定当前前台窗口
+		return
 	if !Target.EnsureActive()
 		return
 	if !DriverStatus.EnsureReady()
@@ -464,6 +466,8 @@ TogglePotion(*) {
 StartPotion() {
 	global Potioning, PotionJobs, PotionCfg
 	if Potioning
+		return
+	if !Target.SelectActive() ; 开始时自动绑定当前前台窗口
 		return
 	if !Target.EnsureActive()
 		return
@@ -679,6 +683,8 @@ FormatColor(c) => Format("0x{:06X}", c)
 StartSell(*) {
 	global Selling
 	if (Running || Selling)
+		return
+	if !Target.SelectActive() ; 开始时自动绑定当前前台窗口
 		return
 	if !Target.EnsureActive()
 		return
@@ -1135,7 +1141,6 @@ ApplyHotkeys() {
 ; coords: {x: X 坐标框, y: Y 坐标框, label: 显示名称}
 StartPick(coords, *) {
 	global PickTarget := coords
-	Target.picking := false
 	SetPickHotkey("On")
 	SetStatus(coords.HasOwnProp("hint") ? coords.hint : "把鼠标移到「" coords.label "」的位置, 按 F9 记录坐标")
 }
@@ -1143,12 +1148,6 @@ StartPick(coords, *) {
 DoPick(*) {
 	global PickTarget
 	SetPickHotkey("Off")
-	if Target.picking {
-		Target.picking := false
-		MouseGetPos(, , &hwnd)
-		Target.Select(hwnd)
-		return
-	}
 	if !PickTarget
 		return
 	MouseGetPos(&x, &y)
@@ -1160,15 +1159,7 @@ DoPick(*) {
 	PickTarget := 0
 }
 
-StartWindowPick(*) {
-	global PickTarget := 0
-	StopAll()
-	Target.picking := true
-	SetPickHotkey("On")
-	SetStatus("把鼠标移到目标窗口，按 F9 选取（无需点击窗口）")
-}
-
-IsPicking(*) => Target.picking || PickTarget
+IsPicking(*) => PickTarget
 
 SetPickHotkey(state) {
 	HotIf(IsPicking)
