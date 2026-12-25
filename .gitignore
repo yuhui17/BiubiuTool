@@ -1,5 +1,8 @@
 # 个人设置 / 自己截的侦测图片
 *.ini
+# dist 里正在使用的配置要一起上传
+!dist/Biubiu按键小工具.ini
+!dist/Biubiu强化小工具.ini
 images/
 
 # exe 运行时自动释放的文件

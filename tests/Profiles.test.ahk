@@ -35,6 +35,7 @@ CurrentProfile := "法师"
 Running := false
 Selling := false
 Potioning := false
+Partying := false
 answer := "Yes"
 startDuringConfirm := false
 prompts := 0
@@ -45,7 +46,7 @@ testGui := Gui()
 ddlProfile := testGui.Add("DropDownList", "Choose2", Profiles)
 try {
 	for name in Profiles
-		for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion"]
+		for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion", "Party"]
 			IniWrite(name, CfgFile, ProfileSection(name, group), "Value")
 	IniWrite("legacy", CfgFile, "Main", "Value")
 	IniWrite("unrelated", CfgFile, "Profile.法师.Main.extra", "Value")
@@ -60,6 +61,10 @@ try {
 	RemoveProfile()
 	Assert(prompts = 0 && FileRead(CfgFile) = original, "贩卖运行中禁止移除")
 	Selling := false
+	Partying := true
+	RemoveProfile()
+	Assert(prompts = 0 && FileRead(CfgFile) = original, "自动接受组队运行中禁止移除")
+	Partying := false
 	answer := "No"
 	RemoveProfile()
 	Assert(prompts = 1 && FileRead(CfgFile) = original && Profiles.Length = 3, "取消确认不改变配置")
@@ -74,7 +79,7 @@ try {
 	Assert(Profiles.Length = 2 && !ProfileExists("法师"), "移除当前配置")
 	Assert(CurrentProfile = "默认" && ddlProfile.Text = "默认", "下拉框切换到剩余配置")
 	Assert(loads = 1 && hotkeyUpdates = 1, "读取剩余配置并更新热键")
-	for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion"] {
+	for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion", "Party"] {
 		Assert(IniRead(CfgFile, ProfileSection("法师", group), "Value", "missing") = "missing", "删除全部配置分组")
 		Assert(IniRead(CfgFile, ProfileSection("弓手", group), "Value") = "弓手", "保留其他角色数据")
 	}

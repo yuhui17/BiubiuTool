@@ -4,10 +4,13 @@ Biubiu按键小工具 (基于 AutoHotInterception)
 - 勾选 "浮动间隔" 后, 每次间隔会额外随机加 0~浮动 ms
 - 鼠标行 X/Y 留空 = 在当前位置点击; 点 "取点" 后把鼠标移到目标按 F9 记录坐标
 - 自动贩卖 (另一个分页): 依次点 ITEM 1 / ITEM 2 页面, 逐格检查第 1~64 格,
-  空格子跳过, 有东西就 右键 -> Enter 确认, 等格子变成空格子再换下一格
+  空格子跳过, 有东西就右键, 等格子变成空格子再换下一格;
+  确认框用 Enter 处理: 贩卖运行期间每隔 N 毫秒 (界面可设) 自动按一次 Enter, 直到结束
 - 自动药水 (第三个分页): 血条 / 蓝条上指定位置变成空血颜色 (POTION_COLOR) 就按吃红 / 吃蓝的按键;
   只用键盘, 可以和连点 / 贩卖同时运行
-- F7 开始连点 / F12 开始贩卖 / F10 开关药水 / F8 全部停止 (可修改)
+- 自动接受组队 (第四个分页): 在目标窗口里找「OK」按钮, 上方还有组队关键字 (例如 XP) 才点 OK;
+  可以和连点 / 贩卖 / 药水同时运行, 鼠标动作会错开
+- F7 开始连点 / F12 开始贩卖 / F10 开关药水 / F11 开关组队 / F8 全部停止 (可修改)
 - 所有输入都通过 Interception 驱动发送 (模拟硬件输入)
 */
 #Requires AutoHotkey v2.0
@@ -72,6 +75,8 @@ TOTAL_SLOTS := 64
 SLOT_MARGIN := 8 ; 判断格子是否为空时, 只在格子中心 ± (图片一半 + 这么多像素) 内找, 避免找到隔壁格子
 CLICK_GAP := 80 ; "每次点击 N 下" 时, 每下之间间隔的毫秒
 SC_ENTER := GetKeySC("Enter") ; 贩卖的确认 = 按 Enter
+ENTER_SPAM_MS := 100 ; 「Enter 每隔 N 毫秒按一次」的默认值 (贩卖运行期间一直按, 直到结束)
+ENTER_MIN_MS := 50 ; Enter 间隔下限 (每次按住 HOLD_MS, 太小会按不过来)
 BTN_LEFT := 0
 BTN_RIGHT := 1
 
@@ -81,11 +86,28 @@ PotionDefaultKeys := ["F1", "F2"]
 POTION_COLOR := 0xAC978B ; 血条 / 蓝条空掉时的颜色: 侦测点变成这个颜色就吃药
 NUDGE_STEP := 1 ; X / Y 旁边 - / + 按钮每点一下移动的像素
 
+; 自动接受组队
+PartyShots := [ ; 侦测图片: OK 按钮 + 关键字 (关键字任一张符合就算组队邀请)
+	{file: A_ScriptDir "\images\party_ok.bmp", label: "OK 按钮", hint: "框选 OK 按钮里面 (不要框到按钮外的背景)"},
+	{file: A_ScriptDir "\images\party_text1.bmp", label: "关键字 1", hint: "框选文字「XP」"},
+	{file: A_ScriptDir "\images\party_text2.bmp", label: "关键字 2", hint: "框选文字「equal」(可不设)"}
+]
+PARTY_TEXT_DX := 200, PARTY_TEXT_UP := 170 ; 只在 OK 按钮中心左右 / 上方这么多像素内找关键字
+PARTY_CONFIRM_MS := 120 ; 第一次侦测到后, 隔这么久再确认一次 (等弹窗动画结束) 才点
+PARTY_HOLD_MS := 60 ; 点 OK 时按住的时间
+PARTY_OV_W := 230, PARTY_OV_H := 22 ; 「开启中」标签的大小
+PARTY_AWAY := 80 ; 光标原本就在 OK 附近时, 点完移到按钮下方这么多像素, 免得挡住下次侦测
+
 LoadProfiles()
 
 Running := false ; 连点运行中
 Selling := false ; 自动贩卖运行中 (两者不能同时运行, 都要用鼠标)
 Potioning := false ; 自动药水运行中 (只用键盘, 可以和上面两个同时运行)
+Partying := false ; 自动接受组队运行中 (可以和上面三个同时运行, 鼠标用 MouseBusy 错开)
+PartySeen := 0 ; 上一次侦测到、等待再次确认的 OK 位置
+PartyClicks := 0 ; 当前这个邀请已经点了几次 (弹窗消失后才算接受成功)
+PartyCount := 0 ; 本次运行已接受几次
+PartyOverlay := 0 ; 游戏窗口顶部的「开启中」标签 (第一次开启时才创建)
 PotionJobs := []
 PotionMarkers := [0, 0] ; 屏幕上的药水侦测点标记 (勾「显示标记」时才创建)
 MARK_DX := 4, MARK_DY := 6 ; 侦测点 (小方框中心) 在标记窗口里的位置
@@ -99,6 +121,7 @@ PickTarget := 0 ; 正在取点的坐标框 {x, y, label}
 StartKey := ""
 SellKey := ""
 PotionKey := ""
+PartyKey := ""
 StopKey := ""
 
 ; 使用第一个键盘 / 鼠标设备发送输入
@@ -115,7 +138,7 @@ catch as e {
 		AHIInitError := "查询 Interception 设备失败：" e.Message
 }
 DriverStatus := InterceptionStatus(AHI, AHIInitError, KbId, MouseId, StopAll)
-Target := TargetWindow(StopAll, SetStatus, () => Running || Selling || Potioning)
+Target := TargetWindow(StopAll, SetStatus, () => Running || Selling || Potioning || Partying)
 
 ; ---------------- 界面 ----------------
 g := Gui(, "Biubiu按键小工具")
@@ -154,9 +177,9 @@ edStop := g.Add("Edit", "x337 y" TOP + 13 " w58 Center ReadOnly", "F8")
 for ed in [edStart, edSell, edPotion, edStop]
 	ed.OnEvent("Focus", CaptureKey.Bind(ed, btnSave))
 
-; 分页: 连点 / 自动贩卖 / 自动药水
+; 分页: 连点 / 自动贩卖 / 自动药水 / 自动接受组队
 BODY := TOP + 30 ; 分页标签的高度, 分页里的控件整体再下移这么多
-tabs := g.Add("Tab3", "x10 y" TOP + 50 " w600 h455", ["连点", "自动贩卖", "自动药水"])
+tabs := g.Add("Tab3", "x10 y" TOP + 50 " w600 h455", ["连点", "自动贩卖", "自动药水", "自动接受组队"])
 
 ; ===== 分页 1: 连点 =====
 tabs.UseTab(1)
@@ -250,11 +273,14 @@ edSellTol := g.Add("Edit", "x102 y" BODY + 300 " w44 Center Number", 30)
 g.Add("Text", "x176 y" BODY + 304, "每次点击")
 edSellClicks := g.Add("Edit", "x236 y" BODY + 300 " w44 Center Number", 1)
 g.Add("Text", "x284 y" BODY + 304, "下")
-g.Add("Text", "x310 y" BODY + 304 " cGray", "(含 Enter 确认; 虚拟机漏点可设 2~3)")
+g.Add("Text", "x330 y" BODY + 304, "Enter 每隔")
+edSellEnterMs := g.Add("Edit", "x406 y" BODY + 300 " w54 Center Number", ENTER_SPAM_MS)
+g.Add("Text", "x466 y" BODY + 304, "毫秒按一次")
 
 g.Add("Text", "x24 y" BODY + 354 " w570 cGray"
 	, "流程: 依次点 ITEM 1 / ITEM 2 页面, 逐格检查第 1~64 格 (跳过「不卖」的两格):`n"
-	. "空格子直接跳过; 有东西就 右键 → Enter 确认, 等格子变成空格子再换下一格。")
+	. "空格子直接跳过; 有东西就右键, 等格子变成空格子再换下一格。`n"
+	. "贩卖期间会持续按 Enter 处理确认框, 直到结束。虚拟机漏点时「每次点击」可设 2~3 下。")
 
 ; ===== 分页 3: 自动药水 =====
 tabs.UseTab(3)
@@ -304,6 +330,37 @@ g.Add("Text", "x24 y" BODY + 272 " w570 cGray"
 	. "吃药后等待这么久才会再吃同一种药。`n"
 	. "药水只用键盘, 可以和连点 / 贩卖同时运行; 按药水键开关, 按停止键全部停止。")
 
+; ===== 分页 4: 自动接受组队 =====
+tabs.UseTab(4)
+g.Add("GroupBox", "x20 y" BODY + 52 " w580 h146", "侦测图片   (先让游戏里弹出组队邀请, 再点「框选截图」)")
+for i, shot in PartyShots {
+	y := BODY + 78 + (i - 1) * 38
+	g.Add("Text", Format("x34 y{} w66", y + 5), shot.label)
+	g.Add("Button", Format("x104 y{} w84 h28", y), "框选截图").OnEvent("Click", ShotParty.Bind(shot))
+	shot.pic := g.Add("Picture", Format("x200 y{} w60 h28 Border", y))
+	shot.txt := g.Add("Text", Format("x272 y{} w110", y + 5), "未截图")
+	g.Add("Text", Format("x384 y{} w210 cGray", y + 5), ["按钮里面, 含 OK 字样", "文字「XP」", "文字「equal」(可不设)"][i])
+}
+
+g.Add("GroupBox", "x20 y" BODY + 208 " w580 h64", "组队设置")
+g.Add("Text", "x34 y" BODY + 236, "开关热键:")
+edParty := g.Add("Edit", "x102 y" BODY + 232 " w70 Center ReadOnly", "F11")
+edParty.OnEvent("Focus", CaptureKey.Bind(edParty, btnSave))
+g.Add("Text", "x190 y" BODY + 236, "侦测间隔ms:")
+edPartyInt := g.Add("Edit", "x274 y" BODY + 232 " w56 Center Number", 500)
+g.Add("Text", "x348 y" BODY + 236, "找图容差:")
+edPartyTol := g.Add("Edit", "x416 y" BODY + 232 " w44 Center Number", 40)
+g.Add("Button", "x484 y" BODY + 230 " w100 h28", "测试侦测").OnEvent("Click", TestParty)
+txtParty := g.Add("Text", "x24 y" BODY + 284 " w570", "未开启")
+
+g.Add("Text", "x24 y" BODY + 312 " w570 cGray"
+	, "找到 OK 按钮, 而且它上方有关键字 (任一张), 才会点 OK; 其他也有 OK 的弹窗不会点。`n"
+	. "弹窗在游戏窗口里的任何位置都可以, 不用取点。点完光标会回到原位, 没点到会自动再点。`n"
+	. "关键字要截得越短越好: 对方名字长短不同, 文字会在不同位置换行。`n"
+	. "「测试侦测」会在整个屏幕上找一次, 只显示结果, 不会点击。`n"
+	. "可以和连点 / 贩卖 / 药水同时运行; 按开关热键开关, 按停止键全部停止。`n"
+	. "开启时游戏窗口顶部会显示绿色标签「自动组队 开启中」, 停止后消失。")
+
 tabs.UseTab()
 txtStatus := g.Add("Text", "x15 y" TOP + 515 " w590 cGray")
 DriverStatus.Attach(g, TOP + 545, 590)
@@ -311,6 +368,7 @@ DriverStatus.Attach(g, TOP + 545, 590)
 LoadConfig()
 ApplyHotkeys()
 UpdateSlotEmptyPreview()
+UpdatePartyPreview()
 SetStatus("")
 g.Show("w620 h" TOP + 615)
 OnMessage(0x201, MarkerMouseDown) ; WM_LBUTTONDOWN: 按住药水标记就拖动
@@ -380,12 +438,14 @@ StopMacro(*) {
 	SetStatus("已停止")
 }
 
-; 停止键: 连点 / 贩卖 / 药水 全部停止
+; 停止键: 连点 / 贩卖 / 药水 / 组队 全部停止
 StopAll(*) {
 	global Selling
 	StopMacro()
 	Selling := false
+	SetTimer(SpamEnter, 0)
 	StopPotion()
+	StopParty()
 }
 
 ; 开始键的热键回调 (mode: "macro" 连点 / "sell" 贩卖);
@@ -394,8 +454,9 @@ HotkeyStart(mode, toggles, *) {
 	global Selling
 	if (Running || Selling) {
 		if toggles {
-			StopMacro() ; 只停连点 / 贩卖, 药水继续
+			StopMacro() ; 只停连点 / 贩卖, 药水 / 组队继续
 			Selling := false
+			SetTimer(SpamEnter, 0)
 		}
 		return
 	}
@@ -679,6 +740,243 @@ ColorNear(a, b, tol) {
 
 FormatColor(c) => Format("0x{:06X}", c)
 
+; ---------------- 自动接受组队 ----------------
+ToggleParty(*) {
+	if Partying {
+		StopParty()
+		SetStatus("自动接受组队已停止")
+	} else {
+		StartParty()
+	}
+}
+
+StartParty() {
+	global Partying, PartySeen, PartyClicks, PartyCount
+	if Partying
+		return
+	if !Target.SelectActive() ; 开始时自动绑定当前前台窗口
+		return
+	if !Target.EnsureActive()
+		return
+	if !DriverStatus.EnsureReady()
+		return
+	if (err := ValidateParty()) != "" {
+		MsgBox(err, "Biubiu按键小工具", "Icon!")
+		return
+	}
+	PartySeen := 0, PartyClicks := 0, PartyCount := 0
+	Partying := true
+	txtParty.Value := "运行中, 等待组队邀请…"
+	ShowPartyOverlay()
+	SetStatus("自动接受组队运行中…   按 " PartyKey " 或 " StopKey " 停止")
+	SetTimer(PartyTick, -1)
+}
+
+StopParty() {
+	global Partying
+	if !Partying
+		return
+	Partying := false
+	SetTimer(PartyTick, 0)
+	HidePartyOverlay()
+	txtParty.Value := "已停止, 本次接受了 " PartyCount " 次"
+}
+
+; 开启期间在游戏窗口顶部中间显示的小标签; 鼠标可以穿透, 不会抢走游戏的焦点
+ShowPartyOverlay() {
+	global PartyOverlay
+	if !PartyOverlay {
+		og := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08000020") ; WS_EX_NOACTIVATE + WS_EX_TRANSPARENT
+		og.BackColor := "103018"
+		og.MarginX := 0, og.MarginY := 0
+		og.SetFont("s9 Bold c50FF80", "Microsoft YaHei UI")
+		label := og.Add("Text", Format("x0 y0 w{} h{} Center 0x200", PARTY_OV_W, PARTY_OV_H))
+		WinSetTransparent(210, og)
+		PartyOverlay := {gui: og, label: label, pos: ""}
+	}
+	text := "● 自动组队 开启中   已接受 " PartyCount " 次"
+	if (PartyOverlay.label.Value != text)
+		PartyOverlay.label.Value := text
+	WinGetClientPos(&wx, &wy, &ww, , Target.hwnd)
+	pos := Format("x{} y{}", wx + (ww - PARTY_OV_W) // 2, wy + 4)
+	if (PartyOverlay.pos != pos) {
+		PartyOverlay.gui.Show(pos Format(" w{} h{} NA", PARTY_OV_W, PARTY_OV_H))
+		PartyOverlay.pos := pos
+	}
+}
+
+HidePartyOverlay() {
+	if !PartyOverlay
+		return
+	PartyOverlay.gui.Hide()
+	PartyOverlay.pos := "" ; 下次开启时重新显示
+}
+
+ValidateParty() {
+	if !FileExist(PartyShots[1].file)
+		return "请先截图「OK 按钮」"
+	if !(FileExist(PartyShots[2].file) || FileExist(PartyShots[3].file))
+		return "请先截图至少一张「关键字」, 否则分不出组队邀请和其他弹窗"
+	return ""
+}
+
+CanSendParty() => Partying && Target.EnsureActive()
+
+; 每次跑完自己安排下一次 (不用固定周期, 避免上一次还没点完又进来)
+PartyTick() {
+	global Partying
+	if !CanSendParty()
+		return
+	try delay := PartyStep()
+	catch as e {
+		StopParty()
+		SetStatus("自动接受组队出错: " e.Message)
+		return
+	}
+	if Partying
+		SetTimer(PartyTick, -delay)
+}
+
+; 侦测一次, 需要时点 OK; 返回隔多少毫秒再侦测
+PartyStep() {
+	global PartySeen, PartyClicks, PartyCount, MouseBusy
+	interval := Max(ToInt(edPartyInt.Value), 100)
+	ShowPartyOverlay() ; 跟着游戏窗口移动, 并更新次数
+	WinGetClientPos(&wx, &wy, &ww, &wh, Target.hwnd)
+	if (FindParty(wx, wy, wx + ww - 1, wy + wh - 1, &x, &y) < 2) {
+		PartySeen := 0
+		if PartyClicks { ; 点过之后弹窗不见了 = 接受成功
+			PartyClicks := 0
+			PartyCount++
+			ShowPartyOverlay()
+			txtParty.Value := "运行中, 已接受 " PartyCount " 次   (最近: " FormatTime(, "HH:mm:ss") ")"
+		}
+		return interval
+	}
+	; 连续两次都在同一位置才点
+	if !(PartySeen && Abs(PartySeen.x - x) <= 2 && Abs(PartySeen.y - y) <= 2) {
+		PartySeen := {x: x, y: y}
+		return PARTY_CONFIRM_MS
+	}
+	Critical "On" ; 检查和占用鼠标之间不能被连点的定时器插进来
+	if MouseBusy ; 连点 / 贩卖正在按着鼠标, 等它松开
+		return 15
+	MouseBusy := true
+	Critical "Off"
+	try {
+		MouseGetPos(&ox, &oy)
+		MoveTo(x, y, CanSendParty)
+		if CanSendParty() {
+			AHI.SendMouseButtonEvent(MouseId, BTN_LEFT, 1)
+			Sleep PARTY_HOLD_MS
+			AHI.SendMouseButtonEvent(MouseId, BTN_LEFT, 0)
+			PartyClicks++
+			Sleep 30
+			; 回到原位; 原位就在按钮附近的话移到下方, 免得光标挡住按钮
+			size := ImageSize(PartyShots[1].file)
+			if (Abs(ox - x) <= size.w && Abs(oy - y) <= size.h * 2)
+				ox := x, oy := y + PARTY_AWAY
+			MoveTo(ox, oy, CanSendParty)
+		}
+	} finally {
+		MouseBusy := false
+	}
+	PartySeen := 0
+	if (PartyClicks >= 5)
+		txtParty.Value := "已点了 " PartyClicks " 次 OK, 弹窗还在, 继续重试…"
+	return Max(interval, 300) ; 给弹窗一点时间关闭
+}
+
+; 在范围内找组队邀请: 返回 2 = 找到 (x, y 是 OK 按钮中心), 1 = 只有 OK 按钮 (其他弹窗), 0 = 没有
+FindParty(x1, y1, x2, y2, &x, &y) {
+	; 只在屏幕范围内找
+	x1 := Max(x1, SysGet(76)), y1 := Max(y1, SysGet(77))
+	x2 := Min(x2, SysGet(76) + SysGet(78) - 1), y2 := Min(y2, SysGet(77) + SysGet(79) - 1)
+	return FindPartyIn(x1, y1, x2, y2, x1, y1, x2, y2, &x, &y)
+}
+
+; 在 (l, t)-(r, b) 里逐个找 OK 按钮并检查关键字; 同时有几个弹窗时, 不是组队的跳过继续找
+; ImageSearch 由上往下、每行由左往右找, 所以剩下的只会在「同一行的右边」和「下面的行」
+FindPartyIn(l, t, r, b, x1, y1, x2, y2, &x, &y) {
+	size := ImageSize(PartyShots[1].file)
+	best := 0
+	while (r - l + 1 >= size.w && b - t + 1 >= size.h
+		&& ImageSearch(&fx, &fy, l, t, r, b, "*" ToInt(edPartyTol.Value) " " PartyShots[1].file)) {
+		x := fx + size.w // 2, y := fy + size.h // 2
+		if PartyTextNear(x, y, x1, y1, x2, y2)
+			return 2
+		best := 1
+		if (FindPartyIn(fx + 1, fy, r, fy + size.h - 1, x1, y1, x2, y2, &x, &y) = 2)
+			return 2
+		t := fy + 1
+	}
+	return best
+}
+
+; OK 按钮上方有没有关键字
+PartyTextNear(x, y, x1, y1, x2, y2) {
+	l := Max(x - PARTY_TEXT_DX, x1), r := Min(x + PARTY_TEXT_DX, x2)
+	t := Max(y - PARTY_TEXT_UP, y1), b := Min(y, y2)
+	for i, shot in PartyShots {
+		if (i = 1 || !FileExist(shot.file))
+			continue
+		size := ImageSize(shot.file)
+		if (r - l + 1 >= size.w && b - t + 1 >= size.h
+			&& ImageSearch(&fx, &fy, l, t, r, b, "*" ToInt(edPartyTol.Value) " " shot.file))
+			return true
+	}
+	return false
+}
+
+; 「测试侦测」: 在整个屏幕上找一次, 只显示结果
+TestParty(*) {
+	if (err := ValidateParty()) != "" {
+		MsgBox(err, "Biubiu按键小工具", "Icon!")
+		return
+	}
+	vx := SysGet(76), vy := SysGet(77)
+	try found := FindParty(vx, vy, vx + SysGet(78) - 1, vy + SysGet(79) - 1, &x, &y)
+	catch as e {
+		SetStatus("测试侦测出错: " e.Message)
+		return
+	}
+	SetStatus(found = 2 ? "测试: 找到组队邀请, OK 按钮在 " x ", " y
+		: found = 1 ? "测试: 找到 OK 按钮, 但上方没有关键字 (不会点)"
+		: "测试: 没有找到 OK 按钮 (弹窗要露出来, 不要被本工具或光标挡住)")
+}
+
+ShotParty(shot, *) {
+	if Partying {
+		SetStatus("请先停止自动接受组队, 再重新截图")
+		return
+	}
+	g.Hide()
+	Sleep 200
+	try r := CaptureRegion(shot.file, shot.hint, true)
+	catch as e {
+		r := ""
+		MsgBox("截图失败: " e.Message, "Biubiu按键小工具", "Icon!")
+	}
+	g.Show()
+	if !r
+		return
+	UpdatePartyPreview()
+	SetStatus(shot.label " 图片已保存, 可以点「测试侦测」确认")
+}
+
+UpdatePartyPreview() {
+	for shot in PartyShots {
+		if FileExist(shot.file) {
+			sz := GetImageSize(shot.file)
+			k := Min(60 / sz.w, 28 / sz.h, 1) ; 太大才缩小, 保持比例
+			shot.pic.Value := Format("*w{} *h{} {}", Max(Round(sz.w * k), 1), Max(Round(sz.h * k), 1), shot.file)
+			shot.txt.Value := "已截图 (" sz.w " x " sz.h ")"
+		} else {
+			shot.txt.Value := "未截图"
+		}
+	}
+}
+
 ; ---------------- 自动贩卖 ----------------
 StartSell(*) {
 	global Selling
@@ -695,7 +993,21 @@ StartSell(*) {
 		return
 	}
 	Selling := true
+	SetTimer(SpamEnter, ToInt(edSellEnterMs.Value)) ; 贩卖期间持续按 Enter, 所有确认框都靠它
 	SetTimer(RunSell, -1)
+}
+
+; 贩卖期间由计时器反复调用: 按一下 Enter; 停止后自己关掉计时器
+SpamEnter() {
+	if !Selling {
+		SetTimer(SpamEnter, 0)
+		return
+	}
+	if !CanSendInput()
+		return
+	AHI.SendKeyEvent(KbId, SC_ENTER, 1)
+	Sleep HOLD_MS
+	AHI.SendKeyEvent(KbId, SC_ENTER, 0)
 }
 
 ValidateSell() {
@@ -714,11 +1026,13 @@ ValidateSell() {
 	s := ToInt(edSellStart.Value)
 	if (s < 1 || s > TOTAL_SLOTS)
 		return "从第几格开始 要填 1 到 " TOTAL_SLOTS
+	if (ToInt(edSellEnterMs.Value) < ENTER_MIN_MS)
+		return "Enter 间隔至少要 " ENTER_MIN_MS " 毫秒"
 	return ""
 }
 
 ; 依次处理勾选的页面, 每页第 1~64 格 (跳过「不卖」的两格):
-; 空格子跳过; 有东西就 右键 -> Enter 确认, 等格子变成空格子再换下一格
+; 空格子跳过; 有东西就右键 (Enter 由 SpamEnter 持续按), 等格子变成空格子再换下一格
 RunSell() {
 	global Selling
 	step := ToInt(edSellStep.Value)
@@ -741,9 +1055,7 @@ RunSell() {
 				ParkMouse() ; 侦测前先把光标移开, 免得挡住格子
 				if (!IsSkipSlot(slot) && !SlotIsEmpty(p)) {
 					SetStatus(where " / " TOTAL_SLOTS ":  贩卖中…   (按 " StopKey " 停止)")
-					ClickPos(p, BTN_RIGHT)
-					SleepSell(step)
-					PressEnter()
+					ClickPos(p, BTN_RIGHT) ; 确认框由 SpamEnter 持续按 Enter 处理
 					SleepSell(step)
 					ParkMouse() ; 右键后光标还停在格子上, 移开再等格子变空
 					SetStatus(where " / " TOTAL_SLOTS ":  等待格子变空…   (按 " StopKey " 停止)")
@@ -773,34 +1085,25 @@ RunSell() {
 ParkMouse() {
 	p := GetSellCoord("park")
 	MoveTo(p.x, p.y)
-	Sleep 20
-}
-
-; 确认 = 按 Enter, 次数同 "每次点击" 的设定
-PressEnter() {
-	Loop Max(ToInt(edSellClicks.Value), 1) {
-		if (A_Index > 1)
-			Sleep CLICK_GAP
-		if !CanSendInput()
-			return
-		AHI.SendKeyEvent(KbId, SC_ENTER, 1)
-		Sleep HOLD_MS
-		AHI.SendKeyEvent(KbId, SC_ENTER, 0)
-	}
 }
 
 ; 在 p 点击 "每次点击" 设定的次数 (虚拟机卡顿时单次点击可能没被游戏收到)
 ClickPos(p, btn := 0) { ; btn: BTN_LEFT / BTN_RIGHT
-	MoveTo(p.x, p.y)
-	Sleep 20 ; 光标到位后等一下再按, 让游戏反应过来
-	Loop Max(ToInt(edSellClicks.Value), 1) {
-		if (A_Index > 1)
-			Sleep CLICK_GAP
-		if !CanSendInput()
-			return
-		AHI.SendMouseButtonEvent(MouseId, btn, 1)
-		Sleep HOLD_MS
-		AHI.SendMouseButtonEvent(MouseId, btn, 0)
+	global MouseBusy
+	MouseBusy := true ; 点完之前不让自动接受组队移动鼠标
+	try {
+		MoveTo(p.x, p.y)
+		Loop Max(ToInt(edSellClicks.Value), 1) {
+			if (A_Index > 1)
+				Sleep CLICK_GAP
+			if !CanSendInput()
+				return
+			AHI.SendMouseButtonEvent(MouseId, btn, 1)
+			Sleep HOLD_MS
+			AHI.SendMouseButtonEvent(MouseId, btn, 0)
+		}
+	} finally {
+		MouseBusy := false
 	}
 }
 
@@ -933,8 +1236,34 @@ UpdateSlotEmptyPreview() {
 }
 
 ; 全屏半透明遮罩, 按住左键拖动框选, 松开后保存为 BMP; Esc 取消
-CaptureRegion(file, hint := "框选图片") {
+; freeze = true: 用遮罩出现之前的画面, 这样按钮不会因为光标停在上面而变色, 也不会拍到游戏光标
+CaptureRegion(file, hint := "框选图片", freeze := false) {
 	vx := SysGet(76), vy := SysGet(77), vw := SysGet(78), vh := SysGet(79)
+	SplitPath(file, , &dir)
+	DirCreate(dir)
+	snap := freeze ? ScreenSnap(vx, vy, vw, vh) : 0
+	try return CaptureRegionFrom(snap, file, hint, vx, vy, vw, vh)
+	finally {
+		if snap {
+			DllCall("SelectObject", "Ptr", snap.dc, "Ptr", snap.old)
+			DllCall("DeleteObject", "Ptr", snap.bmp)
+			DllCall("DeleteDC", "Ptr", snap.dc)
+		}
+	}
+}
+
+; 把屏幕范围复制到内存里
+ScreenSnap(x, y, w, h) {
+	hdc := DllCall("GetDC", "Ptr", 0, "Ptr")
+	mdc := DllCall("CreateCompatibleDC", "Ptr", hdc, "Ptr")
+	hbm := DllCall("CreateCompatibleBitmap", "Ptr", hdc, "Int", w, "Int", h, "Ptr")
+	obm := DllCall("SelectObject", "Ptr", mdc, "Ptr", hbm, "Ptr")
+	DllCall("BitBlt", "Ptr", mdc, "Int", 0, "Int", 0, "Int", w, "Int", h, "Ptr", hdc, "Int", x, "Int", y, "UInt", 0x00CC0020) ; SRCCOPY
+	DllCall("ReleaseDC", "Ptr", 0, "Ptr", hdc)
+	return {dc: mdc, bmp: hbm, old: obm}
+}
+
+CaptureRegionFrom(snap, file, hint, vx, vy, vw, vh) {
 	ov := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale")
 	ov.BackColor := "000000"
 	ov.Show(Format("x{} y{} w{} h{}", vx, vy, vw, vh))
@@ -972,21 +1301,24 @@ CaptureRegion(file, hint := "框选图片") {
 	r := {x: Min(x1, x2), y: Min(y1, y2), w: Abs(x2 - x1) + 1, h: Abs(y2 - y1) + 1}
 	if (r.w < 4 || r.h < 4)
 		return ""
-	Sleep 150 ; 等遮罩完全消失再截图
-	SplitPath(file, , &dir)
-	DirCreate(dir)
-	SaveScreenBmp(r.x, r.y, r.w, r.h, file)
+	if snap {
+		SaveScreenBmp(r.x - vx, r.y - vy, r.w, r.h, file, snap.dc)
+	} else {
+		Sleep 150 ; 等遮罩完全消失再截图
+		SaveScreenBmp(r.x, r.y, r.w, r.h, file)
+	}
 	return r
 }
 
-SaveScreenBmp(x, y, w, h, file) {
+; srcDC: 从这个 DC 复制 (0 = 直接截屏幕)
+SaveScreenBmp(x, y, w, h, file, srcDC := 0) {
 	hdc := DllCall("GetDC", "Ptr", 0, "Ptr")
 	mdc := DllCall("CreateCompatibleDC", "Ptr", hdc, "Ptr")
 	bi := Buffer(40, 0) ; BITMAPINFOHEADER, 24 位
 	NumPut("UInt", 40, "Int", w, "Int", h, "UShort", 1, "UShort", 24, bi)
 	hbm := DllCall("CreateDIBSection", "Ptr", mdc, "Ptr", bi, "UInt", 0, "Ptr*", &bits := 0, "Ptr", 0, "UInt", 0, "Ptr")
 	obm := DllCall("SelectObject", "Ptr", mdc, "Ptr", hbm, "Ptr")
-	DllCall("BitBlt", "Ptr", mdc, "Int", 0, "Int", 0, "Int", w, "Int", h, "Ptr", hdc, "Int", x, "Int", y, "UInt", 0x00CC0020) ; SRCCOPY
+	DllCall("BitBlt", "Ptr", mdc, "Int", 0, "Int", 0, "Int", w, "Int", h, "Ptr", srcDC ? srcDC : hdc, "Int", x, "Int", y, "UInt", 0x00CC0020) ; SRCCOPY
 
 	size := ((w * 3 + 3) & ~3) * h
 	hdr := Buffer(14, 0) ; BITMAPFILEHEADER
@@ -1007,9 +1339,10 @@ SaveScreenBmp(x, y, w, h, file) {
 ; 用 Interception 相对移动把鼠标移到屏幕坐标 (x, y)
 ; 每次都把剩余距离一步瞬移过去 (不是慢慢移动); 系统鼠标加速可能让落点偏一点, 偏了就再瞬移一次修正
 ; 万一加速让它来回过冲, 几次之后改成逐像素收尾
-MoveTo(x, y) {
+; canSend: 每一步之前检查还能不能发送 (自动接受组队用自己的 CanSendParty)
+MoveTo(x, y, canSend := CanSendInput) {
 	Loop 30 {
-		if !CanSendInput()
+		if !canSend()
 			return
 		MouseGetPos(&cx, &cy)
 		dx := x - cx, dy := y - cy
@@ -1022,7 +1355,7 @@ MoveTo(x, y) {
 		AHI.SendMouseMove(MouseId, dx, dy)
 		Sleep 5
 	}
-	Sleep 20
+	Sleep 20 ; 光标到位后等一下, 让游戏反应过来再点击
 }
 
 ; "ctrl+a" -> [ctrl 扫描码, a 扫描码]; 扩展键 (方向键等) GetKeySC 已带 0x100, 正好是 AHI 的格式
@@ -1112,30 +1445,38 @@ ToHotkey(str) {
 
 ; ---------------- 热键 / 取点 ----------------
 ApplyHotkeys() {
-	global StartKey, SellKey, PotionKey, StopKey
-	s := Trim(edStart.Value), b := Trim(edSell.Value), p := Trim(edPotion.Value), t := Trim(edStop.Value)
-	if (s = StartKey && b = SellKey && p = PotionKey && t = StopKey)
+	global StartKey, SellKey, PotionKey, PartyKey, StopKey
+	s := Trim(edStart.Value), b := Trim(edSell.Value), p := Trim(edPotion.Value), c := Trim(edParty.Value), t := Trim(edStop.Value)
+	if (s = StartKey && b = SellKey && p = PotionKey && c = PartyKey && t = StopKey)
 		return
-	if (s = b || p = s || p = b || p = t) {
-		MsgBox("连点 / 贩卖 / 药水 的热键不能设成同一个键, 药水键也不能和停止键相同", "Biubiu按键小工具", "Icon!")
-		edStart.Value := StartKey, edSell.Value := SellKey, edPotion.Value := PotionKey, edStop.Value := StopKey
+	if (s = b || p = s || p = b || p = t || c = s || c = b || c = p || c = t) {
+		MsgBox("连点 / 贩卖 / 药水 / 组队 的热键不能设成同一个键, 药水键和组队键也不能和停止键相同", "Biubiu按键小工具", "Icon!")
+		edStart.Value := StartKey, edSell.Value := SellKey, edPotion.Value := PotionKey, edParty.Value := PartyKey, edStop.Value := StopKey
 		return
 	}
-	for k in [StartKey, SellKey, PotionKey, StopKey]
+	for k in [StartKey, SellKey, PotionKey, PartyKey, StopKey]
 		if (k != "")
 			try Hotkey(ToHotkey(k), "Off")
 	try {
 		Hotkey(ToHotkey(s), HotkeyStart.Bind("macro", s = t), "On")
 		Hotkey(ToHotkey(b), HotkeyStart.Bind("sell", b = t), "On")
 		Hotkey(ToHotkey(p), TogglePotion, "On")
+		Hotkey(ToHotkey(c), ToggleParty, "On")
 		if (t != s && t != b)
 			Hotkey(ToHotkey(t), StopAll, "On")
 	} catch as e {
 		MsgBox("热键设置无效: " e.Message, "Biubiu按键小工具", "Icon!")
 	}
-	StartKey := s, SellKey := b, PotionKey := p, StopKey := t
-	if (!Running && !Selling && !Potioning)
+	StartKey := s, SellKey := b, PotionKey := p, PartyKey := c, StopKey := t
+	if (!Running && !Selling && !Potioning && !Partying)
 		SetStatus("")
+}
+
+; 组队热键的默认值: 旧配置里没有这一项, 选一个没被其他热键用掉的键 (F9 是取点键)
+DefaultPartyKey() {
+	for k in ["F11", "F6", "F5", "F4", "F3"]
+		if (k != edStart.Value && k != edSell.Value && k != edPotion.Value && k != edStop.Value)
+			return k
 }
 
 ; coords: {x: X 坐标框, y: Y 坐标框, label: 显示名称}
@@ -1169,7 +1510,7 @@ SetPickHotkey(state) {
 
 SetStatus(text) {
 	if (text = "")
-		text := "点击按键框后按下要用的键。" StartKey " 连点 / " SellKey " 贩卖 / " PotionKey " 开关药水 / " StopKey " 全部停止"
+		text := "点击按键框后按下要用的键。" StartKey " 连点 / " SellKey " 贩卖 / " PotionKey " 药水 / " PartyKey " 组队 / " StopKey " 全部停止"
 	txtStatus.Value := text
 }
 
@@ -1219,6 +1560,7 @@ SaveProfile(name) {
 	IniWrite(edStart.Value, CfgFile, main, "Start")
 	IniWrite(edSell.Value, CfgFile, main, "Sell")
 	IniWrite(edPotion.Value, CfgFile, main, "Potion")
+	IniWrite(edParty.Value, CfgFile, main, "Party")
 	IniWrite(edStop.Value, CfgFile, main, "Stop")
 	IniWrite(chkJitter.Value, CfgFile, main, "Jitter")
 	for i, r in KeyRows
@@ -1235,17 +1577,21 @@ SaveProfile(name) {
 	IniWrite(chkSellP2.Value, CfgFile, ProfileSection(name, "Sell"), "Page2")
 	IniWrite(ToInt(edSellTol.Value), CfgFile, ProfileSection(name, "Sell"), "Tolerance")
 	IniWrite(Max(ToInt(edSellClicks.Value), 1), CfgFile, ProfileSection(name, "Sell"), "Clicks")
+	IniWrite(Max(ToInt(edSellEnterMs.Value), ENTER_MIN_MS), CfgFile, ProfileSection(name, "Sell"), "EnterMs")
 	potion := ProfileSection(name, "Potion")
 	for i, r in PotionRows
 		IniWrite(Format("{}|{}|{}|{}", r.chk.Value, Trim(r.x.Value), Trim(r.y.Value), r.key.Value), CfgFile, potion, i)
 	IniWrite(ToInt(edPotionInt.Value), CfgFile, potion, "Interval")
 	IniWrite(ToInt(edPotionTol.Value), CfgFile, potion, "Tolerance")
 	IniWrite(ToInt(edPotionCd.Value), CfgFile, potion, "Cooldown")
+	party := ProfileSection(name, "Party")
+	IniWrite(ToInt(edPartyInt.Value), CfgFile, party, "Interval")
+	IniWrite(ToInt(edPartyTol.Value), CfgFile, party, "Tolerance")
 }
 
 CopyProfile(from, to) {
 	global CfgFile, KEY_ROWS, MOUSE_ROWS, SellCoordNames, PotionNames
-	CopyProfileKeys(from, to, "Main", ["Start", "Sell", "Potion", "Stop", "Jitter"])
+	CopyProfileKeys(from, to, "Main", ["Start", "Sell", "Potion", "Party", "Stop", "Jitter"])
 	keys := []
 	Loop KEY_ROWS
 		keys.Push(A_Index)
@@ -1255,11 +1601,12 @@ CopyProfile(from, to) {
 		keys.Push(A_Index)
 	CopyProfileKeys(from, to, "Mouse", keys)
 	CopyProfileKeys(from, to, "SellCoords", SellCoordNames)
-	CopyProfileKeys(from, to, "Sell", ["Step", "StartSlot", "Skip1", "Skip2", "Page1", "Page2", "Tolerance", "Clicks"])
+	CopyProfileKeys(from, to, "Sell", ["Step", "StartSlot", "Skip1", "Skip2", "Page1", "Page2", "Tolerance", "Clicks", "EnterMs"])
 	keys := ["Interval", "Tolerance", "Cooldown"]
 	Loop PotionNames.Length
 		keys.Push(A_Index)
 	CopyProfileKeys(from, to, "Potion", keys)
+	CopyProfileKeys(from, to, "Party", ["Interval", "Tolerance"])
 }
 
 CopyProfileKeys(from, to, group, keys) {
@@ -1274,11 +1621,11 @@ CopyProfileKeys(from, to, group, keys) {
 }
 
 ProfileChanged(ctrl, *) {
-	global CurrentProfile, Running, Selling, Potioning
+	global CurrentProfile, Running, Selling, Potioning, Partying
 	name := ctrl.Text
 	if (name = "" || name = CurrentProfile)
 		return
-	if (Running || Selling || Potioning) {
+	if (Running || Selling || Potioning || Partying) {
 		ctrl.Text := CurrentProfile
 		SetStatus("任务运行中，暂时不能切换配置")
 		return
@@ -1293,8 +1640,8 @@ ProfileChanged(ctrl, *) {
 }
 
 AddProfile(*) {
-	global Profiles, CurrentProfile, Running, Selling, Potioning, ddlProfile
-	if (Running || Selling || Potioning) {
+	global Profiles, CurrentProfile, Running, Selling, Potioning, Partying, ddlProfile
+	if (Running || Selling || Potioning || Partying) {
 		SetStatus("任务运行中，暂时不能新增配置")
 		return
 	}
@@ -1324,8 +1671,8 @@ AddProfile(*) {
 }
 
 RemoveProfile(*) {
-	global CfgFile, Profiles, CurrentProfile, Running, Selling, Potioning, ddlProfile
-	if (Running || Selling || Potioning) {
+	global CfgFile, Profiles, CurrentProfile, Running, Selling, Potioning, Partying, ddlProfile
+	if (Running || Selling || Potioning || Partying) {
 		SetStatus("任务运行中，暂时不能移除配置")
 		return
 	}
@@ -1336,12 +1683,12 @@ RemoveProfile(*) {
 	name := CurrentProfile
 	if (MsgBox("确定移除配置「" name "」吗？`n此配置的设置将被删除，无法撤销。", "移除配置", "YesNo Default2 Icon!") != "Yes")
 		return
-	if (Running || Selling || Potioning || CurrentProfile != name) {
+	if (Running || Selling || Potioning || Partying || CurrentProfile != name) {
 		SetStatus("任务或当前配置已变化，请重新移除配置")
 		return
 	}
 	try {
-		for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion"]
+		for group in ["Main", "Keys", "Mouse", "SellCoords", "Sell", "Potion", "Party"]
 			IniDelete(CfgFile, ProfileSection(name, group))
 	} catch as e {
 		MsgBox("移除配置失败：" e.Message, "Biubiu按键小工具", "Icon!")
@@ -1388,7 +1735,7 @@ LoadSellCoords(profileName := "") {
 
 LoadConfig(ctrl := 0, *) {
 	global CfgFile, CurrentProfile, edStart, edSell, edStop, edSellStep, edSellStart, edSkip1, edSkip2
-	global chkSellP1, chkSellP2, edSellTol, edSellClicks, chkJitter, KeyRows, MouseRows
+	global chkSellP1, chkSellP2, edSellTol, edSellClicks, edSellEnterMs, chkJitter, KeyRows, MouseRows
 	if !FileExist(CfgFile) {
 		if ctrl
 			MsgBox("还没有保存过设置", "Biubiu按键小工具")
@@ -1402,6 +1749,7 @@ LoadConfig(ctrl := 0, *) {
 	edSell.Value := IniRead(CfgFile, main, "Sell", "F12")
 	edPotion.Value := IniRead(CfgFile, main, "Potion", "F10")
 	edStop.Value := IniRead(CfgFile, main, "Stop", "F8")
+	edParty.Value := IniRead(CfgFile, main, "Party", DefaultPartyKey())
 	edSellStep.Value := IniRead(CfgFile, sell, "Step", 300)
 	edSellStart.Value := IniRead(CfgFile, sell, "StartSlot", 1)
 	edSkip1.Value := IniRead(CfgFile, sell, "Skip1", 63)
@@ -1410,6 +1758,7 @@ LoadConfig(ctrl := 0, *) {
 	chkSellP2.Value := ToInt(IniRead(CfgFile, sell, "Page2", 1))
 	edSellTol.Value := IniRead(CfgFile, sell, "Tolerance", 30)
 	edSellClicks.Value := IniRead(CfgFile, sell, "Clicks", 1)
+	edSellEnterMs.Value := IniRead(CfgFile, sell, "EnterMs", ENTER_SPAM_MS)
 	chkJitter.Value := ToInt(IniRead(CfgFile, main, "Jitter", 1))
 	for i, r in KeyRows {
 		keysSection := profileExists ? ProfileSection(CurrentProfile, "Keys") : "Keys"
@@ -1433,10 +1782,14 @@ LoadConfig(ctrl := 0, *) {
 	edPotionInt.Value := IniRead(CfgFile, potion, "Interval", 100)
 	edPotionTol.Value := IniRead(CfgFile, potion, "Tolerance", 20)
 	edPotionCd.Value := IniRead(CfgFile, potion, "Cooldown", 1000)
+	party := profileExists ? ProfileSection(CurrentProfile, "Party") : "Party"
+	edPartyInt.Value := IniRead(CfgFile, party, "Interval", 500)
+	edPartyTol.Value := IniRead(CfgFile, party, "Tolerance", 40)
 	UpdateMarkers()
 	if ctrl {
 		ApplyHotkeys()
 		UpdateSlotEmptyPreview()
+		UpdatePartyPreview()
 		SetStatus("已读取配置")
 	}
 }
